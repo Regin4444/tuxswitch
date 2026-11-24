@@ -1,13 +1,13 @@
-# Saito's AutoSwitcher/Recorder for Input Remapper — example configuration
+# TuxSwitch — example configuration
 #
 #   process_name_or_unique_fragment | device name | preset name (without .json)
 #
 # * The process fragment is matched against the full command line with
 #   `pgrep -fi`, so a distinctive substring is enough. Case-insensitive.
-# * The device name must match Input Remapper exactly — run
-#   `input-remapper-control --list-devices`, or pick it from the GUI.
+# * The device name must match the device exactly — run
+#   `python3 remap-engine.py devices`, or pick it from the GUI.
 # * The preset name is the file in
-#   ~/.config/input-remapper-2/presets/<device>/ without the .json.
+#   presets/<device>/ (beside config.txt) without the .json.
 #
 # Rules are checked top to bottom and the first running process wins, per
 # device. DEFAULT applies to a device when nothing else matches; each device

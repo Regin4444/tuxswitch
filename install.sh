@@ -1,9 +1,10 @@
 #!/bin/sh
-# Installer for Saito's AutoSwitcher/Recorder for Input Remapper.
+# Installer for TuxSwitch — app-aware macro system.
 #
 # POSIX sh on purpose: it has to run before we know anything about the machine.
-# Everything is per-user by default — no root, no distro packages, no writes
-# outside $HOME.
+# The program, config and presets are per-user. The one part that needs root is
+# the remapping engine, a small system service that grabs input devices; it is
+# copied to /usr/local/lib so that what root runs is not writable by the user.
 #
 #   ./install.sh                 set up from this folder: nothing is copied and
 #                                config.txt is created here, so the whole thing
@@ -14,6 +15,7 @@
 #   ./install.sh --no-service    skip the systemd user unit
 #   ./install.sh --no-desktop    skip the application menu entry
 #   ./install.sh --no-start      install but don't enable/start anything
+#   ./install.sh --no-engine     skip the root parts (engine service)
 #   ./install.sh --no-install-deps  never offer to install missing packages
 #   ./install.sh --yes           don't ask for confirmation
 #   ./install.sh --check         only report what's missing, change nothing
@@ -49,8 +51,9 @@ if [ -n "${AUTOSWITCH_IN_TERMINAL:-}" ]; then
   trap 'printf "\nPress Enter to close this window… "; read -r _ 2>/dev/null </dev/tty || true' EXIT
 fi
 
-APP_NAME="input-remapper-autoswitch"
-DISPLAY_NAME="Saito's AutoSwitcher/Recorder for Input Remapper"
+APP_NAME="tuxswitch"
+LEGACY_NAME="input-remapper-autoswitch"   # before the rename; migrated below
+DISPLAY_NAME="TuxSwitch"
 SRC_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}
@@ -64,7 +67,10 @@ DESKTOP_DIR="$XDG_DATA_HOME/applications"
 ICON_DIR="$XDG_DATA_HOME/icons/hicolor/scalable/apps"
 AUTOSTART_DIR="$XDG_CONFIG_HOME/autostart"
 
-WANT_SERVICE=1; WANT_DESKTOP=1; WANT_START=1; CHECK_ONLY=0
+WANT_SERVICE=1; WANT_DESKTOP=1; WANT_START=1; CHECK_ONLY=0; WANT_ENGINE=1
+ENGINE_LIB="/usr/local/lib/$APP_NAME"
+ENGINE_UNIT="/etc/systemd/system/$APP_NAME-engine.service"
+ENGINE_CONF_DIR="/etc/$APP_NAME"
 # In place by default: the folder stays self-contained wherever the user put it,
 # and both halves read the config.txt sitting beside them.
 ASSUME_YES=0; PREFIX_SET=0; WANT_DEPS=1; FOLLOWED_EXISTING=0
@@ -79,6 +85,7 @@ while [ $# -gt 0 ]; do
     --no-service) WANT_SERVICE=0; shift ;;
     --no-desktop) WANT_DESKTOP=0; shift ;;
     --no-start) WANT_START=0; shift ;;
+    --no-engine) WANT_ENGINE=0; shift ;;
     --check) CHECK_ONLY=1; shift ;;
     -h|--help) sed -n '2,/^$/p' "$0" | sed 's/^#\{0,1\} \{0,1\}//'; exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
@@ -87,8 +94,12 @@ done
 
 # An existing install wins over the default: re-running this should update what
 # is already there, never quietly relocate it and orphan the config.
-if [ "$PREFIX_SET" -eq 0 ] && [ -r "$BIN_DIR/$APP_NAME" ]; then
-  OLD_PREFIX=$(sed -n 's|^exec "\(.*\)/auto-switch.sh".*|\1|p' "$BIN_DIR/$APP_NAME" | head -1)
+EXISTING_WRAPPER=""
+for w in "$BIN_DIR/$APP_NAME" "$BIN_DIR/$LEGACY_NAME"; do
+  [ -r "$w" ] && { EXISTING_WRAPPER="$w"; break; }
+done
+if [ "$PREFIX_SET" -eq 0 ] && [ -n "$EXISTING_WRAPPER" ]; then
+  OLD_PREFIX=$(sed -n 's|^exec "\(.*\)/auto-switch.sh".*|\1|p' "$EXISTING_WRAPPER" | head -1)
   if [ -n "$OLD_PREFIX" ] && [ -d "$OLD_PREFIX" ]; then
     PREFIX="$OLD_PREFIX"
     FOLLOWED_EXISTING=1
@@ -150,28 +161,24 @@ pkg_name() {
   case "$PM:$1" in
     pacman:pyqt6)      echo python-pyqt6 ;;
     pacman:evdev)      echo python-evdev ;;
-    pacman:remapper)   echo "" ;;              # AUR only — handled separately
     pacman:procps)     echo procps-ng ;;
     pacman:libnotify)  echo libnotify ;;
     pacman:python)     echo python ;;
 
     apt:pyqt6)         echo python3-pyqt6 ;;
     apt:evdev)         echo python3-evdev ;;
-    apt:remapper)      echo input-remapper ;;
     apt:procps)        echo procps ;;
     apt:libnotify)     echo libnotify-bin ;;
     apt:python)        echo python3 ;;
 
     dnf:pyqt6|yum:pyqt6)         echo python3-pyqt6 ;;
     dnf:evdev|yum:evdev)         echo python3-evdev ;;
-    dnf:remapper|yum:remapper)   echo input-remapper ;;
     dnf:procps|yum:procps)       echo procps-ng ;;
     dnf:libnotify|yum:libnotify) echo libnotify ;;
     dnf:python|yum:python)       echo python3 ;;
 
     zypper:pyqt6)      echo python3-qt6 ;;
     zypper:evdev)      echo python3-evdev ;;
-    zypper:remapper)   echo input-remapper ;;
     zypper:procps)     echo procps ;;
     zypper:libnotify)  echo libnotify-tools ;;
     zypper:python)     echo python3 ;;
@@ -233,7 +240,6 @@ pkg_hint() {
   name="$(pkg_name "$1")"
   if [ -z "$name" ]; then
     case "$1" in
-      remapper) echo "install Input Remapper: https://github.com/sezanzeb/input-remapper" ;;
       pyqt6)    echo "install PyQt6 for python3 (pip install --user PyQt6)" ;;
       evdev)    echo "install python-evdev (pip install --user evdev)" ;;
       *)        echo "install $1" ;;
@@ -253,14 +259,6 @@ need_add() { NEED="$NEED $1"; }
 if have bash; then ok "bash"; else bad "bash is required"; MISSING_REQUIRED=1; fi
 if have pgrep; then ok "pgrep"; else bad "pgrep is required"; need_add procps; MISSING_REQUIRED=1; fi
 
-if have input-remapper-control; then
-  ok "input-remapper-control"
-else
-  bad "input-remapper-control not found"
-  need_add remapper
-  MISSING_REQUIRED=1
-fi
-
 if have python3; then
   if python3 -c "import PyQt6.QtWidgets" 2>/dev/null; then
     ok "python3 + PyQt6 (GUI available)"
@@ -269,14 +267,16 @@ if have python3; then
     need_add pyqt6
   fi
   if python3 -c "import evdev" 2>/dev/null; then
-    ok "python-evdev (recording available)"
+    ok "python-evdev (the engine and recording)"
   else
-    warn "python-evdev missing — the GUI can't record keys or detect devices"
+    bad "python-evdev is required — the remapping engine is built on it"
     need_add evdev
+    MISSING_REQUIRED=1
   fi
 else
-  warn "python3 missing — the GUI won't start, the switcher still will"
+  bad "python3 is required"
   need_add python
+  MISSING_REQUIRED=1
 fi
 
 have flock       && ok "flock" || warn "flock missing — single-instance locking disabled"
@@ -292,21 +292,14 @@ else
   warn "no systemd user session — will install an XDG autostart entry instead"
 fi
 
-# Input Remapper's own daemon: reachable unprivileged, or does it need root?
-NEEDS_ROOT=0
-if have input-remapper-control; then
-  if input-remapper-control --command hello >/dev/null 2>&1; then
-    ok "Input Remapper daemon reachable without root"
-  elif have sudo && sudo -n input-remapper-control --command hello >/dev/null 2>&1; then
-    ok "Input Remapper daemon reachable via passwordless sudo"
-  else
-    NEEDS_ROOT=1
-    warn "can't reach the Input Remapper daemon"
-    warn "  start it first:  sudo systemctl enable --now input-remapper.service"
-    warn "  if it still fails, the switcher needs a NOPASSWD sudoers rule:"
-    warn "  echo \"\$USER ALL=(ALL) NOPASSWD: \$(command -v input-remapper-control)\" |"
-    warn "    sudo tee /etc/sudoers.d/input-remapper-autoswitch"
-  fi
+# Input Remapper grabs the same devices, so it has to be off for the engine to
+# get them. Its presets are imported once, below.
+REMAPPER_ON=0
+if have systemctl && { systemctl is-active --quiet input-remapper.service 2>/dev/null \
+    || systemctl is-enabled --quiet input-remapper.service 2>/dev/null; }; then
+  REMAPPER_ON=1
+  warn "Input Remapper's service is on — it will be stopped and masked so it"
+  warn "  can't hold the devices (undo: sudo systemctl unmask input-remapper)"
 fi
 
 # ---------------------------------------------------------- install missing
@@ -346,58 +339,14 @@ if [ -n "$NEED" ] && [ "$CHECK_ONLY" -eq 0 ] && [ "$WANT_DEPS" -eq 1 ]; then
         say "Re-checking"
         MISSING_REQUIRED=0
         have pgrep || { bad "pgrep still missing"; MISSING_REQUIRED=1; }
-        if have input-remapper-control; then ok "input-remapper-control"
-        else bad "input-remapper-control still missing"; MISSING_REQUIRED=1; fi
         python3 -c "import PyQt6.QtWidgets" 2>/dev/null && ok "PyQt6" || \
           warn "PyQt6 still missing — the GUI won't start"
-        python3 -c "import evdev" 2>/dev/null && ok "python-evdev" || \
-          warn "python-evdev still missing — recording unavailable"
+        if python3 -c "import evdev" 2>/dev/null; then ok "python-evdev"
+        else bad "python-evdev still missing"; MISSING_REQUIRED=1; fi
       fi
     fi
   fi
 
-  # Input Remapper isn't in the official repos everywhere.
-  case " $UNAVAILABLE " in
-    *" remapper "*)
-      say ""
-      if [ "$PM" = pacman ]; then
-        AUR_HELPER=""
-        for helper in yay paru pikaur trizen; do
-          have "$helper" && { AUR_HELPER="$helper"; break; }
-        done
-        if [ -n "$AUR_HELPER" ]; then
-          say "Input Remapper is in the AUR, not the official Arch repos."
-          say "It can be built and installed with:"
-          say "    $AUR_HELPER -S input-remapper"
-          do_aur=1
-          if [ "$ASSUME_YES" -eq 0 ]; then
-            printf 'Do that now? [Y/n] '
-            if [ -r /dev/tty ] && [ -c /dev/tty ] && read -r a 2>/dev/null </dev/tty; then :
-            elif [ -t 0 ]; then read -r a || a=""; else a=""; fi
-            case "$a" in [Nn]*) do_aur=0 ;; esac
-          fi
-          if [ "$do_aur" -eq 1 ]; then
-            say ""
-            # AUR helpers must not run as root; they call sudo themselves.
-            if "$AUR_HELPER" -S --needed input-remapper; then
-              have input-remapper-control && { ok "Input Remapper installed"; MISSING_REQUIRED=0; } \
-                || warn "the build finished but input-remapper-control still isn't on PATH"
-            else
-              warn "the AUR build did not succeed — install it by hand:"
-              warn "  $AUR_HELPER -S input-remapper"
-            fi
-          fi
-        else
-          warn "Input Remapper is in the AUR, not the official Arch repos."
-          warn "  install an AUR helper (yay or paru) and run:  yay -S input-remapper"
-          warn "  or build it by hand from https://aur.archlinux.org/packages/input-remapper"
-        fi
-      else
-        warn "Input Remapper isn't packaged for this distro as far as this"
-        warn "installer knows — install it from"
-        warn "  https://github.com/sezanzeb/input-remapper#installation"
-      fi ;;
-  esac
 fi
 
 if [ "$MISSING_REQUIRED" -eq 1 ]; then
@@ -425,6 +374,12 @@ else
   say "                  (copied from $SRC_DIR)"
 fi
 say "  Config          $CONFIG_DIR/config.txt"
+say "  Presets         $CONFIG_DIR/presets"
+if [ ! -d "$CONFIG_DIR/presets" ]; then
+  for d in "$XDG_CONFIG_HOME/input-remapper-2/presets" "$XDG_CONFIG_HOME/input-remapper/presets"; do
+    [ -d "$d" ] && { say "                  (imported once from $d, which is left as it is)"; break; }
+  done
+fi
 if [ "$FOLLOWED_EXISTING" -eq 1 ]; then
   say ""
   say "  (matching the install already set up — --here or --prefix moves it)"
@@ -437,8 +392,20 @@ elif [ "$WANT_SERVICE" -eq 1 ]; then
 fi
 [ "$WANT_DESKTOP" -eq 1 ] && say "  Menu entry      $DESKTOP_DIR/$APP_NAME.desktop"
 say "  Commands        $BIN_DIR/$APP_NAME, $BIN_DIR/$APP_NAME-gui"
-say ""
-say "Nothing outside your home directory is touched, and no root is needed."
+if [ "$WANT_ENGINE" -eq 1 ]; then
+  say ""
+  say "With root (${ROOT_PREFIX:-as root}), for the remapping engine:"
+  say "  Engine          $ENGINE_LIB/remap-engine.py"
+  say "  Service         $ENGINE_UNIT"
+  say "  Allowed users   $ENGINE_CONF_DIR/engine.conf  (adds $(id -un))"
+  [ "$REMAPPER_ON" -eq 1 ] && say "  Input Remapper  input-remapper.service stopped, disabled and masked"
+  say "  python-evdev    kept as an explicit package, so removing Input Remapper"
+  say "                  later can't take it with it"
+else
+  say ""
+  say "The engine service is skipped (--no-engine); nothing outside your home"
+  say "directory is touched."
+fi
 if [ "$PREFIX" != "$SRC_DIR" ]; then
   say "Tip: --here installs into this folder instead, so you can keep the whole"
   say "     thing wherever you like and move it later."
@@ -466,9 +433,35 @@ fi
 say ""
 say "Installing"
 
+# ---------------------------------------------- migrate from the old name
+# Until 2026-11 this was "Saito's AutoSwitcher/Recorder", with ids
+# input-remapper-autoswitch. Take its place cleanly: stop and remove the old
+# user unit, launchers and menu entry, and carry backups and window state over.
+# (The old engine service is swapped out in the root step below.)
+STATE_HOME=${XDG_STATE_HOME:-$HOME/.local/state}
+if [ -e "$BIN_DIR/$LEGACY_NAME" ] || [ -e "$UNIT_DIR/$LEGACY_NAME.service" ] \
+   || [ -d "$XDG_DATA_HOME/$LEGACY_NAME" ] || [ -d "$STATE_HOME/$LEGACY_NAME" ]; then
+  if [ "$HAVE_SYSTEMD" -eq 1 ]; then
+    systemctl --user disable --now "$LEGACY_NAME.service" >/dev/null 2>&1 || true
+  fi
+  rm -f "$UNIT_DIR/$LEGACY_NAME.service" "$BIN_DIR/$LEGACY_NAME" "$BIN_DIR/$LEGACY_NAME-gui" \
+        "$DESKTOP_DIR/$LEGACY_NAME.desktop" "$ICON_DIR/$LEGACY_NAME.svg" \
+        "$AUTOSTART_DIR/$LEGACY_NAME.desktop"
+  [ "$HAVE_SYSTEMD" -eq 1 ] && systemctl --user daemon-reload >/dev/null 2>&1 || true
+  for base in "$XDG_DATA_HOME" "$STATE_HOME"; do
+    [ -d "$base/$LEGACY_NAME" ] || continue
+    if [ ! -e "$base/$APP_NAME" ]; then
+      mv "$base/$LEGACY_NAME" "$base/$APP_NAME"
+    else
+      cp -an "$base/$LEGACY_NAME/." "$base/$APP_NAME/" && rm -rf "$base/$LEGACY_NAME"
+    fi
+  done
+  ok "moved over from the old name ($LEGACY_NAME): old service, commands and menu entry removed, backups kept"
+fi
+
 mkdir -p "$PREFIX" "$CONFIG_DIR" "$BIN_DIR"
 
-for f in auto-switch.sh autoswitch-gui.py; do
+for f in auto-switch.sh autoswitch-gui.py remap-engine.py; do
   [ -f "$SRC_DIR/$f" ] || { bad "missing source file: $f"; exit 1; }
   [ "$SRC_DIR" = "$PREFIX" ] || cp -f "$SRC_DIR/$f" "$PREFIX/$f"
   chmod +x "$PREFIX/$f"
@@ -510,8 +503,8 @@ if [ ! -f "$CONFIG_DIR/settings.conf" ]; then
 check_interval=5
 reload_interval=60
 notifications=1
-# Leave empty to auto-detect ~/.config/input-remapper-2 or ~/.config/input-remapper
-input_remapper_config_dir=
+# Leave empty to keep presets in the presets/ folder beside config.txt
+preset_dir=
 EOF
   ok "created settings -> $CONFIG_DIR/settings.conf"
 fi
@@ -534,6 +527,133 @@ case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
   *) warn "$BIN_DIR is not on your PATH — add it to your shell profile" ;;
 esac
+
+# ---------------------------------------------------------------- presets
+if [ ! -d "$CONFIG_DIR/presets" ]; then
+  IMPORTED=0
+  for d in "$XDG_CONFIG_HOME/input-remapper-2/presets" "$XDG_CONFIG_HOME/input-remapper/presets"; do
+    [ -d "$d" ] || continue
+    if python3 "$PREFIX/remap-engine.py" --preset-dir "$CONFIG_DIR/presets" import --from "$d" \
+        | sed 's/^/    /'; then
+      ok "imported Input Remapper presets from $d"
+      IMPORTED=1
+    else
+      warn "importing presets from $d failed"
+    fi
+    break
+  done
+  [ "$IMPORTED" -eq 1 ] || { mkdir -p "$CONFIG_DIR/presets"; ok "preset folder -> $CONFIG_DIR/presets"; }
+else
+  ok "kept existing presets -> $CONFIG_DIR/presets"
+fi
+
+# ---------------------------------------------------------------- engine
+if [ "$WANT_ENGINE" -eq 1 ]; then
+  if [ -z "$ROOT_PREFIX" ] && [ "$(id -u)" -ne 0 ]; then
+    bad "no sudo/doas/run0/pkexec found — install the engine as root:"
+    bad "  re-run this installer as root, or use --no-engine"
+  else
+    # One escalation for all of it, so at most one password prompt.
+    # shellcheck disable=SC2016
+    if ${ROOT_PREFIX:+$ROOT_PREFIX }sh -c '
+      set -e
+      app="$1"; src="$2"; lib="$3"; unit="$4"; confdir="$5"; user="$6"; remapper="$7"
+      legacy="$8"; pm="$9"
+      # python-evdev usually arrived as a dependency of Input Remapper. Once
+      # that is uninstalled, "remove with unneeded dependencies" (pacman -Rs,
+      # apt autoremove, dnf autoremove) would take evdev too and the engine
+      # would stop working, so record it as something the user wants.
+      case "$pm" in
+        pacman)
+          if pacman -Qqd python-evdev >/dev/null 2>&1; then
+            pacman -D --asexplicit python-evdev >/dev/null && echo "    kept python-evdev: marked explicitly installed"
+          fi ;;
+        apt)
+          if apt-mark showauto 2>/dev/null | grep -qx python3-evdev; then
+            apt-mark manual python3-evdev >/dev/null && echo "    kept python3-evdev: marked manually installed"
+          fi ;;
+        dnf|yum)
+          if rpm -q python3-evdev >/dev/null 2>&1; then
+            { dnf mark user python3-evdev || dnf mark install python3-evdev; } >/dev/null 2>&1 \
+              && echo "    kept python3-evdev: marked user-installed"
+          fi ;;
+      esac
+      python3 -c "import evdev" 2>/dev/null || {
+        echo "    root cannot import python-evdev (installed with pip --user?)" >&2; exit 1; }
+      # The engine under its old name: stop it, keep its allowed users.
+      if [ -e "/etc/systemd/system/$legacy-engine.service" ] || [ -d "/usr/local/lib/$legacy" ] \
+         || [ -d "/etc/$legacy" ]; then
+        systemctl disable --now "$legacy-engine.service" >/dev/null 2>&1 || true
+        rm -f "/etc/systemd/system/$legacy-engine.service"
+        rm -rf "/usr/local/lib/$legacy"
+        if [ -f "/etc/$legacy/engine.conf" ] && [ ! -f "$confdir/engine.conf" ]; then
+          mkdir -p "$confdir"
+          mv "/etc/$legacy/engine.conf" "$confdir/engine.conf"
+        fi
+        rm -rf "/etc/$legacy"
+        echo "    replaced the engine service $legacy-engine"
+      fi
+      install -D -m 0755 "$src" "$lib/remap-engine.py"
+      chown root:root "$lib" "$lib/remap-engine.py"
+      mkdir -p "$confdir"
+      conf="$confdir/engine.conf"
+      if [ ! -f "$conf" ]; then
+        printf "%s\n" "# Users allowed to tell the engine what to remap (names or uids)." \
+          "allowed_users = $user" > "$conf"
+      elif ! grep -Eq "^[[:space:]]*allowed_users[[:space:]]*=.*([[:space:]=,]|^)$user([[:space:],]|\$)" "$conf"; then
+        if grep -q "^[[:space:]]*allowed_users" "$conf"; then
+          sed -i "s/^\([[:space:]]*allowed_users[[:space:]]*=.*\)\$/\1 $user/" "$conf"
+        else
+          printf "allowed_users = %s\n" "$user" >> "$conf"
+        fi
+      fi
+      chmod 0644 "$conf"
+      cat > "$unit" <<UNIT
+[Unit]
+Description=TuxSwitch remapping engine
+After=systemd-udevd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env python3 $lib/remap-engine.py daemon
+RuntimeDirectory=$app
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+      if [ "$remapper" = 1 ]; then
+        systemctl disable --now input-remapper.service >/dev/null 2>&1 || true
+        systemctl mask input-remapper.service >/dev/null 2>&1 || true
+      fi
+      systemctl daemon-reload
+      systemctl enable "$app-engine.service" >/dev/null 2>&1
+      # restart, not start: an update must replace the code that is running
+      systemctl restart "$app-engine.service"
+    ' sh "$APP_NAME" "$PREFIX/remap-engine.py" "$ENGINE_LIB" "$ENGINE_UNIT" \
+         "$ENGINE_CONF_DIR" "$(id -un)" "$REMAPPER_ON" "$LEGACY_NAME" "$PM"; then
+      ok "engine -> $ENGINE_LIB/remap-engine.py"
+      ok "engine service enabled and (re)started"
+      [ "$REMAPPER_ON" -eq 1 ] && ok "input-remapper.service stopped and masked"
+      if have input-remapper-control || have input-remapper-service; then
+        say "    Input Remapper itself is no longer needed and can be uninstalled;"
+        say "    python-evdev stays installed either way."
+      fi
+      i=0
+      while [ $i -lt 20 ] && ! python3 "$PREFIX/remap-engine.py" hello >/dev/null 2>&1; do
+        sleep 0.25; i=$((i+1))
+      done
+      python3 "$PREFIX/remap-engine.py" hello >/dev/null 2>&1 && ok "engine answering" \
+        || warn "the engine isn't answering yet — check: journalctl -u $APP_NAME-engine"
+    else
+      bad "installing the engine failed — remapping will not work until it is in place"
+    fi
+  fi
+fi
 
 # ---------------------------------------------------------------- autostart
 if [ "$WANT_SERVICE" -eq 1 ] && [ "$HAVE_SYSTEMD" -eq 1 ]; then
@@ -558,8 +678,10 @@ EOF
   systemctl --user daemon-reload
   ok "systemd unit -> $UNIT_DIR/$APP_NAME.service"
   if [ "$WANT_START" -eq 1 ]; then
-    systemctl --user enable --now "$APP_NAME.service" >/dev/null 2>&1 \
-      && ok "service enabled and started" \
+    # restart, not just start: an update must replace the code already running
+    systemctl --user enable "$APP_NAME.service" >/dev/null 2>&1 && \
+    systemctl --user restart "$APP_NAME.service" >/dev/null 2>&1 \
+      && ok "service enabled and (re)started" \
       || warn "could not start the service — check: systemctl --user status $APP_NAME"
   fi
 elif [ "$WANT_SERVICE" -eq 1 ]; then
@@ -593,9 +715,9 @@ if [ "$WANT_DESKTOP" -eq 1 ]; then
 [Desktop Entry]
 Type=Application
 Name=$DISPLAY_NAME
-Comment=Switch Input Remapper presets per game, and record macros
+Comment=App-aware macro system: key layouts, macros and per-game presets
 Exec=$BIN_DIR/$APP_NAME-gui
-Icon=input-remapper-autoswitch
+Icon=tuxswitch
 Terminal=false
 Categories=Settings;HardwareSettings;
 EOF
@@ -610,6 +732,5 @@ say "  Control:    $APP_NAME {start|stop|status|restart|paths}"
 say "  Config:     $CONFIG_DIR/config.txt"
 [ "$HAVE_SYSTEMD" -eq 1 ] && [ "$WANT_SERVICE" -eq 1 ] && \
   say "  Logs:       journalctl --user -u $APP_NAME -f"
-[ "$NEEDS_ROOT" -eq 1 ] && \
-  say "  NOTE: the Input Remapper daemon wasn't reachable — see the warnings above."
+[ "$WANT_ENGINE" -eq 1 ] && say "  Engine:     journalctl -u $APP_NAME-engine -f"
 say ""

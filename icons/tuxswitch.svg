@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- TuxSwitch icon: a keycap with a penguin's face. Original drawing, MIT like the rest. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="black" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3a3f48"/><stop offset="1" stop-color="#0c0e11"/></linearGradient>
+    <linearGradient id="white" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#d5dae2"/></linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffd35c"/><stop offset="1" stop-color="#e09a12"/></linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#6aa2ff"/><stop offset="1" stop-color="#2f6fe0"/></linearGradient>
+  </defs>
+  <!-- keycap: side, top, and the dished face -->
+  <rect x="14" y="26" width="228" height="218" rx="44" fill="#1d4fb0"/>
+  <rect x="14" y="14" width="228" height="214" rx="44" fill="url(#accent)"/>
+  <rect x="38" y="30" width="180" height="168" rx="30" fill="#ffffff" fill-opacity="0.12"/>
+  <!-- penguin face -->
+  <g transform="translate(128 118) scale(1.25) translate(-128 -92)">
+    <circle cx="128" cy="92" r="58" fill="url(#black)"/>
+    <ellipse cx="128" cy="112" rx="42" ry="30" fill="url(#white)"/>
+    <ellipse cx="110" cy="86" rx="17" ry="21" fill="url(#white)"/>
+    <ellipse cx="146" cy="86" rx="17" ry="21" fill="url(#white)"/>
+    <circle cx="114" cy="90" r="7.5" fill="#111"/>
+    <circle cx="142" cy="90" r="7.5" fill="#111"/>
+    <circle cx="116.5" cy="87.5" r="2.6" fill="#fff"/>
+    <circle cx="144.5" cy="87.5" r="2.6" fill="#fff"/>
+    <path d="M108 106 Q128 96 148 106 Q138 124 128 126 Q118 124 108 106 Z" fill="url(#gold)"/>
+  </g>
+</svg>

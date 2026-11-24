@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Saito's AutoSwitcher/Recorder for Input Remapper — GUI configurator.
+"""TuxSwitch — app-aware macro system. The GUI.
 
-Edits the mapping config (process|device|preset), edits Input Remapper presets,
-and controls the input-remapper-autoswitch user service. Run with --help for how
-the config file is located.
+Edits the mapping config (process|device|preset), edits presets and records
+macros, and controls the tuxswitch user service. Remapping
+itself is done by remap-engine.py, the root system service beside this file.
+Run with --help for how the config file is located.
 """
 
 import functools
@@ -18,12 +19,15 @@ import sys
 import time
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QEventLoop, QProcess, QTimer
-from PyQt6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QIcon,
-                         QKeySequence, QShortcut)
+from PyQt6.QtCore import (QEventLoop, QObject, QPointF, QProcess, QRectF, QSize, Qt,
+                          QTimer, pyqtSignal)
+from PyQt6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QIcon, QKeySequence,
+                         QLinearGradient, QPainter, QPainterPath, QPen, QShortcut)
 from PyQt6.QtWidgets import (
     QAbstractButton, QAbstractItemView, QAbstractSpinBox,
-    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFrame,
+    QListWidgetItem, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QStyle,
+    QStyledItemDelegate,
     QInputDialog,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
     QListWidget, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
@@ -33,8 +37,8 @@ from PyQt6.QtWidgets import (
 
 HOME = Path.home()
 SCRIPT_DIR = Path(__file__).resolve().parent
-APP_NAME = "input-remapper-autoswitch"   # ids: unit, paths, icon
-DISPLAY_NAME = "Saito's AutoSwitcher/Recorder for Input Remapper"
+APP_NAME = "tuxswitch"   # ids: unit, paths, icon
+DISPLAY_NAME = "TuxSwitch"
 
 XDG_CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config")
 XDG_DATA_HOME = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share")
@@ -109,17 +113,29 @@ def read_settings(config_dir):
     return settings
 
 
-def resolve_remapper_dir(settings):
-    """Input Remapper 2.x uses input-remapper-2; 1.x uses input-remapper."""
-    env = os.environ.get("INPUT_REMAPPER_CONFIG_DIR") or settings.get(
-        "input_remapper_config_dir")
+def resolve_preset_dir(config_file, settings):
+    """presets/ beside config.txt, like everything else — same order as
+    auto-switch.sh and remap-engine.py."""
+    env = os.environ.get("AUTOSWITCH_PRESET_DIR") or settings.get("preset_dir")
     if env:
         return Path(env).expanduser()
-    for name in ("input-remapper-2", "input-remapper"):
-        candidate = XDG_CONFIG_HOME / name
-        if candidate.is_dir():
-            return candidate
-    return XDG_CONFIG_HOME / "input-remapper-2"
+    return config_file.parent / "presets"
+
+
+def load_engine():
+    """remap-engine.py, imported as a module: the GUI uses its preset format,
+    macro checker and client so that all three halves always agree."""
+    import importlib.util
+    path = SCRIPT_DIR / "remap-engine.py"
+    if not path.is_file():
+        sys.exit(f"remap-engine.py is missing from {SCRIPT_DIR}")
+    spec = importlib.util.spec_from_file_location("remap_engine", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+ENGINE = load_engine()
 
 
 def config_from_argv(argv):
@@ -134,11 +150,10 @@ def config_from_argv(argv):
 
 CONFIG_FILE = resolve_config_file(config_from_argv(sys.argv[1:]))
 SETTINGS = read_settings(CONFIG_FILE.parent)
-REMAPPER_DIR = resolve_remapper_dir(SETTINGS)
-PRESET_DIR = REMAPPER_DIR / "presets"
+PRESET_DIR = resolve_preset_dir(CONFIG_FILE, SETTINGS)
 SERVICE = f"{APP_NAME}.service"
 APP_ICON = APP_NAME            # must match Icon= in the .desktop install.sh writes
-REMAPPER_SERVICE = "input-remapper.service"  # system service, needs root
+ENGINE_SERVICE = f"{APP_NAME}-engine.service"  # system service, needs root
 DEFAULT_PRESET = "Default"
 
 HEADER = "# process_name_or_unique_fragment | device name | preset name (without .json)\n"
@@ -239,23 +254,12 @@ def known_devices():
 
 
 def mappable_devices():
-    """Devices Input Remapper would actually offer to map.
-
-    Raw evdev enumeration is no good here — it includes HDMI audio nodes, power
-    buttons and Input Remapper's own virtual devices. Its grouping code already
-    classifies devices as keyboard/mouse/gamepad/tablet, so use that and keep
-    only the ones with a type.
-    """
+    """Plugged-in devices with keys or buttons, minus virtual ones (the engine's
+    own, Sunshine's, an old Input Remapper's). Read from sysfs, so no access to
+    the devices themselves is needed."""
     try:
-        from inputremapper.groups import _Groups
-    except ImportError:
-        return []
-    try:
-        groups = _Groups()
-        groups.refresh()
-        return sorted({group.key for group in getattr(groups, "_groups", [])
-                       if group.types and group.key})
-    except Exception:
+        return [name for name, _kinds in ENGINE.mappable_devices()]
+    except OSError:
         return []
 
 
@@ -342,23 +346,11 @@ def normalize(text):
 
 
 def safe_preset_name(name):
-    """Input Remapper stores presets as <name>.json, so keep it path-safe."""
+    """Presets are stored as <name>.json, so keep it path-safe."""
     return re.sub(r"[/\\:\x00]", "-", name).strip() or "Unnamed"
 
 
-# ---------------- stale origin_hash repair ----------------
-#
-# Input Remapper tags every mapping with an origin_hash identifying the exact
-# /dev/input/eventXX it was recorded from:
-#
-#     md5(str(device.capabilities(absinfo=False)) + device.name)
-#
-# It is meant to be stable, but it is derived from the device's *capabilities* —
-# so a kernel, driver or firmware update that changes what the device reports
-# silently changes the hash. Every preset recorded before that keeps pointing at
-# a device node that no longer exists, and those mappings quietly stop firing.
-# Re-recording a key fixes it, which is why the symptom looks like "the key is
-# assigned but does nothing".
+# ---------------- devices and the engine ----------------
 
 
 def input_nodes():
@@ -392,27 +384,19 @@ def unreadable_input_names():
     return names
 
 
-def current_device_hashes():
-    """{hash: {"name", "path", "codes", "count"}} for every live input device."""
-    try:
-        import evdev
-    except ImportError:
-        return None  # python-evdev missing; caller reports it
-    from hashlib import md5
+def device_nodes(device_name):
+    """Every /dev/input node carrying this device's name, readable or not.
 
-    found = {}
-    for path in input_nodes():
-        try:
-            device = evdev.InputDevice(path)
-            capabilities = device.capabilities(absinfo=False)
-        except (OSError, PermissionError):
-            continue
-        digest = md5((str(capabilities) + device.name).encode()).hexdigest().lower()
-        codes = {(ev_type, code) for ev_type, code_list in capabilities.items()
-                 for code in code_list}
-        found[digest] = {"name": device.name, "path": path, "codes": codes,
-                         "count": len(codes), "phys": device.phys or "",
-                         "virtual": "input-remapper" in (device.phys or "")}
+    The engine binds presets by name and grabs whichever of these can report
+    the preset's keys, so which node sends a keypress on a given boot no longer
+    matters.
+    """
+    found = []
+    for path in sorted(Path("/dev/input").glob("event*"),
+                       key=lambda p: int(p.name[5:]) if p.name[5:].isdigit() else 0):
+        identity = ENGINE.node_identity(str(path))
+        if identity and identity[0] == device_name:
+            found.append(str(path))
     return found
 
 
@@ -427,7 +411,7 @@ def trash_dir():
 
 
 def delete_preset(device, preset):
-    """Move a preset out of Input Remapper's directory. (ok, message)."""
+    """Move a preset to the trash folder. (ok, message)."""
     if preset == DEFAULT_PRESET:
         return False, f"refused to delete “{DEFAULT_PRESET}”"
     source = PRESET_DIR / device / f"{preset}.json"
@@ -480,114 +464,56 @@ def choose_base_preset(parent, device, what):
     return name if ok else None
 
 
-BUS_TAKEN_RE = re.compile(r"already running|Name request has failed", re.I)
+def write_empty_preset(path, device):
+    """A valid preset with no mappings yet."""
+    ENGINE.write_preset(path, ENGINE.new_preset(device))
 
 
-DAEMON_EXE = "input-remapper-service"
+def read_preset(path, device):
+    """(data, notes) for a preset file; an Input Remapper-format file left over
+    from before is converted on the fly (and saved in the new format next time)."""
+    raw = json.loads(Path(path).read_text() or "[]")
+    if ENGINE.is_preset(raw):
+        raw["format"] = ENGINE.PRESET_FORMAT      # older name; saved as the new one
+        return raw, []
+    data, notes = ENGINE.convert_remapper_preset(raw, device)
+    return data, ["converted from Input Remapper's format"] + notes
 
 
-def _is_daemon_process(pid):
-    """True only for a real daemon process — never for something that merely
-    mentions the name.
-
-    Deliberately strict: this drives a kill. Matching on the whole command line
-    (pgrep -f style) also matches a shell running a grep for it, an editor with
-    the file open, or this program's own helpers, and killing those would be
-    catastrophic. Only argv[0]/argv[1] count, which is where an interpreter puts
-    the script it is running.
-    """
+def engine_send(command, **fields):
+    """One request to the engine. Never raises: {"ok": False, "error": …}."""
     try:
-        argv = [a for a in Path(f"/proc/{pid}/cmdline").read_bytes()
-                .decode("utf-8", "replace").split("\0") if a]
-    except OSError:
-        return False
-    return any(arg == DAEMON_EXE or arg.endswith(f"/{DAEMON_EXE}")
-               for arg in argv[:2])
-
-
-def squatting_daemons():
-    """PIDs of input-remapper daemons that systemd is *not* supervising.
-
-    Closing the Input Remapper GTK app can orphan the daemon it spawned. The
-    orphan keeps the inputremapper.Control bus name, so systemd's own copy dies
-    with "Is the service already running?" on every start attempt, forever.
-    Anything outside the input-remapper.service cgroup is such a squatter.
-    """
-    ours = {os.getpid(), os.getppid()}
-    squatters = []
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit():
-            continue
-        pid = int(entry.name)
-        if pid in ours or not _is_daemon_process(pid):
-            continue
-        try:
-            cgroup = (entry / "cgroup").read_text()
-        except OSError:
-            continue  # already gone
-        if REMAPPER_SERVICE not in cgroup:
-            squatters.append(str(pid))
-    return squatters
-
-
-def stop_injections():
-    """Ask the daemon to stop injecting, which releases every key it holds.
-
-    Always do this before a daemon dies. A daemon killed mid-press takes its
-    virtual keyboard with it, so the key-up never arrives and the desktop is
-    left with a key stuck down.
-    """
-    control = shutil.which("input-remapper-control")
-    if not control:
-        return False
-    code, _out = run_command([control, "--command", "stop-all"], 10_000)
-    return code == 0
+        return ENGINE.send(dict(fields, command=command))
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 def release_all_keys():
-    """Belt and braces: send a key-up for everything, so nothing stays held.
+    """Release every key the engine's own devices have down."""
+    return bool(engine_send("release-all").get("ok"))
 
-    Sent from two devices that are *shaped* like a keyboard and a mouse, rather
-    than one device declaring every code there is. That matters: libinput
-    classifies a device by the codes it advertises, and one carrying keyboard,
-    pointer, joystick and gamepad buttons at once is not a keyboard or a
-    pointer, so the compositor ignores its releases — which is exactly why a key
-    stranded by a restart stayed stuck despite this running.
 
-    Releasing a key that isn't held is a no-op, so this can only ever unstick
-    things. Best effort — if uinput isn't writable we simply skip it.
-    """
+def apply_now(device, preset):
+    """Apply a preset straight away. (ok, message)."""
+    path = PRESET_DIR / device / f"{preset}.json"
     try:
-        from evdev import UInput, ecodes
-    except ImportError:
-        return False
+        data, _notes = read_preset(path, device)
+    except (OSError, ValueError) as exc:
+        return False, f"could not read “{preset}”: {exc}"
+    reply = engine_send("apply", device=device, preset_name=preset, preset=data)
+    if not reply.get("ok"):
+        return False, reply.get("error", "apply failed")
+    problems = reply.get("errors") or []
+    return True, (f"applied “{preset}”" + (f" ({len(problems)} mapping(s) skipped: "
+                                           f"{problems[0]})" if problems else ""))
 
-    # BTN_MISC..BTN_GEAR_UP is the button range; everything else in `keys` is a
-    # keyboard key.
-    all_codes = sorted(ecodes.keys.keys())
-    keyboard = [c for c in all_codes if c < 0x100 or c >= 0x160]
-    pointer = [c for c in range(0x110, 0x118)]      # BTN_LEFT..BTN_TASK
 
-    released = False
-    for name, caps, codes in (
-            ("autoswitch-key-release-keyboard", {ecodes.EV_KEY: keyboard}, keyboard),
-            ("autoswitch-key-release-mouse",
-             {ecodes.EV_KEY: pointer,
-              ecodes.EV_REL: [ecodes.REL_X, ecodes.REL_Y]}, pointer)):
-        try:
-            device = UInput(caps, name=name)
-        except (OSError, PermissionError):
-            continue
-        try:
-            time.sleep(0.4)  # let the compositor register the new device
-            for code in codes:
-                device.write(ecodes.EV_KEY, code, 0)
-            device.syn()
-            time.sleep(0.2)
-            released = True
-        finally:
-            device.close()
-    return released
+def active_preset(device):
+    """The preset the engine has on a device right now, or None."""
+    for entry in engine_send("status").get("devices") or []:
+        if entry.get("device") == device:
+            return entry.get("preset")
+    return None
 
 
 # Clearing a key the compositor still believes is held means the evdev node it
@@ -614,7 +540,7 @@ def usb_sysfs_id_for(device_name):
     Climbs from the device's /sys entry until it reaches the USB device that
     owns it — the event node itself sits several levels below.
     """
-    for path, _digest in device_nodes(device_name):
+    for path in device_nodes(device_name):
         node = Path("/sys/class/input") / Path(path).name / "device"
         try:
             node = node.resolve()
@@ -633,9 +559,9 @@ def usb_sysfs_id_for(device_name):
 def reset_input_device(device_name):
     """Make a device disconnect and come back, clearing any key stuck down.
 
-    A key held while Input Remapper is torn down never delivers its release, and
-    the compositor keeps that key down for the whole session — every app, with
-    and without Shift. Key state is tracked per device, so a synthetic device
+    A key whose release never arrived (a remapper torn down mid-press, a crash)
+    stays down in the compositor for the whole session — every app, with and
+    without Shift. Key state is tracked per device, so a synthetic device
     cannot release it on the real one's behalf; only the device itself can, and
     re-enumerating it is what makes the compositor drop the state.
     """
@@ -652,169 +578,17 @@ def reset_input_device(device_name):
                    f"{(out or '').strip().splitlines()[-1] if out else 'reset failed'}")
 
 
-def presets_for_device_paths(device):
-    """Every non-empty preset file belonging to a device."""
-    directory = PRESET_DIR / device
-    if not directory.is_dir():
-        return []
-    return [f for f in sorted(directory.glob("*.json")) if f.stat().st_size]
+def reload_switcher():
+    """Restart the switcher so it re-reads config.txt and re-applies presets.
 
-
-def clear_squatters():
-    """Evict orphaned daemons holding the bus name. (killed_pids, note).
-
-    Injections are stopped first so no key is left down, then the processes are
-    terminated gently (SIGTERM) before SIGKILL, and finally every key is
-    released as a safety net.
+    Presets themselves need nothing restarted — the switcher reads the file
+    each time it applies one — but the switcher only re-reads config.txt every
+    minute, and remembers what it last applied.
     """
-    pids = squatting_daemons()
-    if not pids:
-        return [], ""
-
-    stop_injections()
-    time.sleep(0.3)
-
-    code, out, _how = run_privileged(["kill"] + pids)
-    if code != 0:
-        return [], f"could not stop stray daemon(s) {', '.join(pids)}: {out}"
-
-    for _ in range(20):
-        time.sleep(0.25)
-        if not squatting_daemons():
-            break
-    else:  # still there — escalate
-        run_privileged(["kill", "-9"] + squatting_daemons())
-        time.sleep(0.5)
-
-    release_all_keys()
-    return pids, ""
-
-
-REMAPPER_BUS_NAME = "inputremapper.Control"
-
-
-NAME_HAS_OWNER = ["busctl", "--system", "call", "org.freedesktop.DBus",
-                  "/org/freedesktop/DBus", "org.freedesktop.DBus",
-                  "NameHasOwner", "s", REMAPPER_BUS_NAME]
-
-
-def bus_name_free():
-    """True when nothing owns Input Remapper's D-Bus name.
-
-    Asks dbus directly. `busctl status` looks like it would do, but its exit
-    code does not distinguish "no such name" from other failures, so it reads as
-    free even while the name is held.
-    """
-    try:
-        res = subprocess.run(NAME_HAS_OWNER, capture_output=True, text=True,
-                             timeout=5)
-    except (OSError, subprocess.TimeoutExpired):
-        return True  # can't tell, so don't hold the restart up over it
-    if res.returncode != 0:
-        return True
-    return "true" not in res.stdout
-
-
-def restart_remapper_service():
-    """Stop Input Remapper, wait for its D-Bus name to be free, then start it.
-
-    `systemctl restart` launches the new daemon a couple of milliseconds after
-    the old one exits — before dbus has processed the old owner disconnecting.
-    The new daemon then loses the race for `inputremapper.Control`, logs "Is the
-    service already running?" and exits 9, leaving the unit dead:
-
-        15:11:04.341  Deactivated successfully
-        15:11:04.343  Starting ...
-        15:11:04.541  ERROR: Is the service already running?
-        15:11:04.590  Main process exited, status=9/n/a
-
-    Doing the stop and the start as separate steps, with a wait in between for
-    the name to actually be released, makes it deterministic. Returns
-    (code, output, how) exactly like run_privileged.
-    """
-    stop = ["systemctl", "stop", REMAPPER_SERVICE]
-    start = ["systemctl", "start", REMAPPER_SERVICE]
-
-    if passwordless_sudo():
-        code, out, how = run_privileged(stop)
-        if code != 0:
-            return code, out, how
-        deadline = time.monotonic() + 3
-        while not bus_name_free() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        return run_privileged(start)
-
-    # Without passwordless sudo each escalation costs the user a password
-    # prompt, so run the whole sequence inside a single one.
-    script = (f"systemctl stop {REMAPPER_SERVICE}; "
-              f"i=0; while [ $i -lt 60 ] && "
-              f"{shlex.join(NAME_HAS_OWNER)} 2>/dev/null | grep -q true; do "
-              f"sleep 0.05; i=$((i+1)); done; "
-              f"exec systemctl start {REMAPPER_SERVICE}")
-    return run_privileged(["sh", "-c", script])
-
-
-def reload_remapper():
-    """Restart Input Remapper so it sees new presets, then the switcher.
-
-    Order matters. The switcher polls every few seconds and each poll runs
-    input-remapper-control, which D-Bus-activates a daemon of its own; if that
-    lands while the unit is restarting it grabs the bus name and systemd's copy
-    dies with "Is the service already running?". So the switcher is stopped for
-    the duration. Restarting it afterwards is also what forces the profile to be
-    re-applied — its last-applied cache would otherwise skip it.
-    """
-    messages = []
-    switcher_was_up = systemctl("is-active", SERVICE, check_output=True) == "active"
-    if switcher_was_up:
-        systemctl("stop", SERVICE)
-
-    # Release everything the daemon is holding *before* it is torn down, so a
-    # restart can never strand a key in the down position.
-    stop_injections()
-
-    code, out, how = restart_remapper_service()
-    if code != 0 and how != "denied":
-        time.sleep(1.5)  # give a lingering daemon time to drop the bus name
-        code, out, how = restart_remapper_service()
-
-    # Still refusing to start? Something outside systemd owns the bus name —
-    # typically a daemon orphaned by the Input Remapper GTK app. Restarting can
-    # never win that on its own, so evict the squatter and try once more.
-    if code != 0 and how != "denied" and BUS_TAKEN_RE.search(
-            (out or "") + systemctl("status", REMAPPER_SERVICE, check_output=True,
-                                    system=True)):
-        killed, note = clear_squatters()
-        if note:
-            messages.append(note)
-        if killed:
-            messages.append(f"cleared {len(killed)} orphaned daemon(s) holding the "
-                            "D-Bus name")
-            code, out, how = restart_remapper_service()
-
-    if code != 0 and how == "denied":
-        messages.append("Input Remapper NOT restarted (authorization declined) — "
-                        f"run: sudo systemctl restart {REMAPPER_SERVICE}")
-    elif code == 0:
-        for _ in range(20):  # wait for the daemon to own the bus before poking it
-            if systemctl("is-active", REMAPPER_SERVICE,
-                         check_output=True, system=True) == "active":
-                break
-            time.sleep(0.25)
-        # A key held across the teardown loses its key-up with the old daemon's
-        # virtual keyboard, so make sure nothing is left down.
-        release_all_keys()
-        messages.append("Input Remapper restarted")
-    else:
-        messages.append(f"Input Remapper restart FAILED: {out.splitlines()[0] if out else ''}")
-
-    if switcher_was_up:
-        code, out = systemctl("start", SERVICE)
-        messages.append("auto-switch restarted" if code == 0
-                        else f"auto-switch start failed: {out}")
-    else:
-        messages.append("auto-switch left stopped")
-    return "; ".join(messages)
+    if systemctl("is-active", SERVICE, check_output=True) != "active":
+        return "auto-switch is stopped — nothing re-applied"
+    code, out = systemctl("restart", SERVICE)
+    return "auto-switch restarted" if code == 0 else f"auto-switch restart failed: {out}"
 
 
 # ---------------- Steam library scanning ----------------
@@ -1001,9 +775,9 @@ class ProcessPicker(QDialog):
 
 # ---------------- preset editing ----------------
 #
-# The editor drives Input Remapper's own model classes rather than hand-rolling
-# the JSON, so validation, defaults and the on-disk format all come from the
-# source of truth and stay correct across its versions.
+# Presets are plain JSON in remap-engine.py's format, and the editor checks
+# them with the engine's own parser, so what it calls valid is exactly what the
+# engine will run.
 
 
 def guard(method):
@@ -1036,181 +810,53 @@ def guard(method):
     return wrapper
 
 
-def import_remapper():
-    """Input Remapper's own config classes, or None when unavailable."""
-    try:
-        from inputremapper.configs.preset import Preset
-        from inputremapper.configs.mapping import KnownUinput, MappingType
-        from inputremapper.configs.input_config import InputCombination, InputConfig
-    except ImportError:
-        return None
-    # input-remapper-git after 2.2.1.r11 merged the lax UIMapping into Mapping,
-    # swapped Preset's mapping_factory= for strict=, dropped Preset.__iter__ and
-    # replaced Mapping.get_error() with a list of readable strings. Support both.
-    try:
-        from inputremapper.configs.mapping import UIMapping
-    except ImportError:
-        try:
-            from inputremapper.configs.mapping import Mapping as UIMapping
-        except ImportError:
-            return None
-        new_preset = lambda path: Preset(path, strict=False)
-        preset_mappings = lambda preset: preset.get_mappings()
+class InputKey:
+    """One key of a trigger; .type/.code like an evdev event."""
+    __slots__ = ("type", "code")
 
-        def mapping_problem(mapping):
-            return "; ".join(mapping.get_readable_strict_errors())
-    else:
-        new_preset = lambda path: Preset(path, mapping_factory=UIMapping)
-        preset_mappings = lambda preset: list(preset)
-
-        def mapping_problem(mapping):
-            error = mapping.get_error()
-            if not error:
-                return ""
-            lines = str(error).strip().splitlines()
-            return " ".join(line.strip() for line in lines[1:4]) or lines[0]
-    return {"Preset": Preset, "UIMapping": UIMapping, "KnownUinput": KnownUinput,
-            "MappingType": MappingType, "InputCombination": InputCombination,
-            "InputConfig": InputConfig, "new_preset": new_preset,
-            "preset_mappings": preset_mappings, "mapping_problem": mapping_problem}
+    def __init__(self, code, ev_type=1):
+        self.type, self.code = ev_type, code
 
 
-def device_nodes(device_name):
-    """Every live /dev/input node belonging to a device, with its origin hash."""
-    live = current_device_hashes() or {}
-    return [(info["path"], digest) for digest, info in live.items()
-            if info["name"] == device_name]
+class EditMapping:
+    """A mapping being edited: a trigger (keys held together) and an output.
 
-
-def device_node_capabilities(device_name):
-    """{origin hash: {(type, code), ...}} for a device's real nodes.
-
-    input-remapper's own forwarding devices carry the *same* name as the device
-    they stand in for, so matching on the name alone picks those up too. They
-    exist only while an injection is running, which makes a preset bound to one
-    dead the moment injection stops — they are excluded here.
+    Anything else stored on the mapping (per-mapping settings, a name) is kept
+    in `extra` and written back untouched.
     """
-    live = current_device_hashes() or {}
-    return {digest: info["codes"] for digest, info in live.items()
-            if info["name"] == device_name and not info.get("virtual")}
 
+    def __init__(self, trigger=None, output=None, extra=None):
+        self.input_combination = [InputKey(c) for c in (trigger or [])]
+        self.output_symbol = output
+        self.extra = dict(extra or {})
 
-def mirror_preset_data(data, node_caps):
-    """Write each mapping once per node that can report it. (data, added).
+    @classmethod
+    def from_data(cls, entry):
+        codes = ENGINE.trigger_codes(entry.get("trigger"))
+        extra = {k: v for k, v in entry.items() if k not in ("trigger", "output")}
+        return cls(codes, entry.get("output"), extra)
 
-    Which /dev/input node a device sends its key presses from is not stable
-    across reboots — the same keypad was measured on input1 one boot and input0
-    the next — and a mapping only fires on the node named by its origin_hash.
-    Storing a copy per node makes the preset match whichever one is emitting;
-    the copies on the other nodes simply never fire.
+    def to_data(self):
+        return dict(self.extra, trigger=[key_name(k.code) for k in self.input_combination],
+                    output=(self.output_symbol or "").strip())
 
-    Only nodes that advertise every code of the combination get a copy, and that
-    restriction is load-bearing rather than tidiness. Injector._find_input_device
-    accepts a node only if it both matches the hash *and* reports the code; when
-    it fails, input-remapper rewrites that mapping's origin_hash onto a node
-    picked by its own fallback ranking. With copies already present that rewrite
-    lands on one that exists and raises KeyError, killing the whole injection.
+    def has_input_defined(self):
+        return bool(self.input_combination)
 
-    The whole combination is copied per node rather than each config
-    independently: every key of a combination comes from one device node, so
-    this is len(nodes) copies, not a product.
-    """
-    if not node_caps:
-        return data, 0
-    out, seen, written = [], set(), 0
-    for mapping in (data if isinstance(data, list) else []):
-        combination = mapping.get("input_combination") or []
-        needed = {(c.get("type"), c.get("code")) for c in combination
-                  if c.get("type") is not None and c.get("code") is not None}
-        candidates = [d for d, codes in sorted(node_caps.items())
-                      if needed and needed <= codes]
-        if not combination or not candidates:
-            key = json.dumps(mapping, sort_keys=True)
-            if key not in seen:
-                seen.add(key)
-                out.append(mapping)
-                written += 1
-            continue
-        for digest in candidates:
-            copy = json.loads(json.dumps(mapping))
-            for config in copy.get("input_combination") or []:
-                config["origin_hash"] = digest
-            key = json.dumps(copy, sort_keys=True)
-            if key in seen:
-                continue
-            seen.add(key)
-            out.append(copy)
-            written += 1
-    return out, max(0, written - len(data))
-
-
-def mirror_preset_file(path, device, node_caps=None):
-    """Expand one preset on disk so it covers every node that can report it."""
-    if node_caps is None:
-        node_caps = device_node_capabilities(device)
-    if not node_caps:
-        return 0
-    try:
-        data = json.loads(Path(path).read_text())
-    except (OSError, ValueError):
-        return 0
-    data, added = mirror_preset_data(data, node_caps)
-    if not added:
-        return 0
-    try:
-        Path(path).write_text(json.dumps(data, indent=4))
-    except OSError:
-        return 0
-    return added
-
-
-def mirror_device_presets(device):
-    """Make every preset of a device boot-proof. (changed, added, stamp)."""
-    node_caps = device_node_capabilities(device)
-    if not node_caps:
-        return [], 0, ""
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    changed, added = [], 0
-    for f in presets_for_device_paths(device):
+    def problem(self):
+        """Why the engine would refuse this mapping, or ''."""
+        if not self.input_combination:
+            return "no input key"
+        if not (self.output_symbol or "").strip():
+            return "no output"
         try:
-            original = f.read_text()
-        except OSError:
-            continue
-        backup = backup_dir() / device
-        try:
-            backup.mkdir(parents=True, exist_ok=True)
-            (backup / f"{f.name}.{stamp}").write_text(original)
-        except OSError:
-            continue
-        n = mirror_preset_file(f, device, node_caps)
-        if n:
-            changed.append((f.stem, n))
-            added += n
-    return changed, added, stamp
+            ENGINE.compile_output(self.output_symbol)
+        except ENGINE.MacroError as exc:
+            return str(exc)
+        return ""
 
-
-def collapse_mirrored(mappings):
-    """Fold per-node copies back into one entry each, for display and editing.
-
-    Copies that differ only by origin_hash are one logical mapping; anything
-    that differs in output is left alone, so a genuinely per-node mapping is
-    never silently merged away.
-    """
-    kept, seen = [], set()
-    for mapping in mappings:
-        try:
-            combination = [(c.type, c.code, getattr(c, "analog_threshold", None))
-                           for c in mapping.input_combination]
-            rest = mapping.dict(exclude={"input_combination"})
-            key = repr((combination, sorted(rest.items(), key=lambda kv: kv[0])))
-        except Exception:
-            kept.append(mapping)
-            continue
-        if key in seen:
-            continue
-        seen.add(key)
-        kept.append(mapping)
-    return kept
+    def is_valid(self):
+        return not self.problem()
 
 
 def event_label(ev_type, code):
@@ -1244,8 +890,8 @@ class Recorder(QDialog):
     """Capture a keypress from real hardware instead of typing its name.
 
     Two modes. "input" listens to the preset's own device — which means pausing
-    injection first, because the daemon holds an exclusive grab on it while
-    injecting. "output" listens to everything else, so you can press the key you
+    the engine first, because it holds an exclusive grab on it while
+    remapping. "output" listens to everything else, so you can press the key you
     want produced.
     """
 
@@ -1321,9 +967,9 @@ class Recorder(QDialog):
         if not self._devices:
             self.label.setText(
                 "<b>Could not get exclusive access to the device.</b><br><br>"
-                "Something else is holding it — usually Input Remapper still "
-                "injecting, or its own GUI being open. Close the Input Remapper "
-                "window and try again.")
+                "Something else is holding it — usually Input Remapper's service "
+                "still running (sudo systemctl disable --now input-remapper), or "
+                "a game with exclusive access. Close it and try again.")
         elif failed:
             # Partial access is the dangerous case: the dialog looks fine but the
             # node carrying the keypresses may be the one we missed.
@@ -1331,7 +977,8 @@ class Recorder(QDialog):
                 self.label.text()
                 + f"<br><br><span style='color:#c07000'>Note: {len(failed)} of "
                 f"{len(paths)} device nodes could not be captured. If nothing is "
-                "detected, close the Input Remapper window and retry.</span>")
+                "detected, close whatever else is holding the device and "
+                "retry.</span>")
 
     def _read(self, device):
         import evdev
@@ -1392,48 +1039,6 @@ class Recorder(QDialog):
         super().accept()
 
 
-def detect_target(output_symbol=None, output_type=None, output_code=None):
-    """Which virtual device can emit this output — keyboard, mouse, or both.
-
-    Uses Input Remapper's own per-target capability tables rather than guessing
-    from the KEY_/BTN_ prefix: BTN_LEFT is a mouse button, BTN_SOUTH is a
-    gamepad one, and only the tables know which target covers which codes.
-    Returns the narrowest target that can emit everything, or None.
-    """
-    try:
-        from inputremapper.injection.global_uinputs import DEFAULT_UINPUTS
-        import evdev
-    except ImportError:
-        return None
-
-    needed = set()
-    for name in re.findall(r"\b(?:KEY|BTN)_[A-Z0-9_]+", output_symbol or ""):
-        code = evdev.ecodes.ecodes.get(name)
-        if code is not None:
-            needed.add((evdev.ecodes.EV_KEY, code))
-    # Wheel steps name no KEY_/BTN_ symbol, so without this a scroll-only macro
-    # looks like it needs nothing and can be left on the keyboard target — which
-    # carries no EV_REL codes at all, so it would emit silently nothing.
-    for ev_name, code_name in re.findall(
-            r"\b(?:e|event)\(\s*(EV_[A-Z]+)\s*,\s*([A-Z0-9_]+)",
-            output_symbol or ""):
-        ev_type = evdev.ecodes.ecodes.get(ev_name)
-        code = evdev.ecodes.ecodes.get(code_name)
-        if ev_type is not None and code is not None:
-            needed.add((ev_type, code))
-    if output_type is not None and output_code is not None:
-        needed.add((output_type, output_code))
-    if not needed:
-        return None
-
-    # Narrowest first, so a keyboard-only macro doesn't claim a combined device.
-    for target in ("keyboard", "mouse", "gamepad", "keyboard + mouse"):
-        capabilities = DEFAULT_UINPUTS.get(target, {})
-        if all(code in capabilities.get(ev_type, []) for ev_type, code in needed):
-            return target
-    return None
-
-
 def uses_left_click_input(mapping):
     """Does this mapping consume the left mouse button?"""
     try:
@@ -1447,33 +1052,16 @@ def uses_left_click_input(mapping):
 
 
 def produces_left_click(mapping):
-    """Does this mapping actually give left click back?
-
-    The target device has to be able to emit it: a mapping that outputs
-    BTN_LEFT to the *keyboard* uinput produces nothing, and would otherwise look
-    like a safe way to keep clicking.
-    """
-    try:
-        import evdev
-        from inputremapper.injection.global_uinputs import DEFAULT_UINPUTS
-    except ImportError:
-        return False
-
-    mentions = "btn_left" in (mapping.output_symbol or "").lower() or (
-        mapping.output_type, mapping.output_code) == (
-        evdev.ecodes.EV_KEY, evdev.ecodes.BTN_LEFT)
-    if not mentions:
-        return False
-
-    capabilities = DEFAULT_UINPUTS.get(mapping.target_uinput or "", {})
-    return evdev.ecodes.BTN_LEFT in capabilities.get(evdev.ecodes.EV_KEY, [])
+    """Does this mapping give left click back? The engine always sends BTN_LEFT
+    from its virtual mouse, so mentioning it is enough."""
+    return bool(re.search(r"\bbtn_left\b", (mapping.output_symbol or "").lower()))
 
 
 def disables_left_click(mappings):
     """True when a preset swallows left click without handing it back.
 
     Losing left click makes a desktop very hard to recover — you can't click the
-    Input Remapper window to undo it — so this is worth blocking on. A mapping
+    window you'd need to undo it — so this is worth blocking on. A mapping
     that remaps left click *to* left click, or another that re-emits it, is fine.
     """
     valid = [m for m in mappings if m.is_valid()]
@@ -1482,13 +1070,6 @@ def disables_left_click(mappings):
     return not any(produces_left_click(m) for m in valid)
 
 
-def leading_int(text):
-    """First integer in a label like '2  (EV_REL — relative…)'; None if absent."""
-    match = re.match(r"\s*(-?\d+)", text or "")
-    return int(match.group(1)) if match else None
-
-
-# A trailing wait inside a hold() is what paces the loop; accept both spellings.
 TRAILING_WAIT_RE = re.compile(r"\.(?:wait|w)\((\d+)\)\s*$")
 
 
@@ -1709,7 +1290,7 @@ def step_text(step):
     if "up" in step:
         return f"key_up({step['up']})"
     if "scroll" in step:
-        # Both halves, exactly as Input Remapper's own wheel() does. The virtual
+        # Both halves, as the engine's own wheel() does. The virtual
         # mouse advertises hi-res support, and libinput ignores plain REL_WHEEL
         # on any device that does — so the low-res event alone scrolls nothing.
         # 120 hi-res units is one notch (kernel EV_REL documentation).
@@ -1803,7 +1384,7 @@ def parse_macro_steps(text):
 class MacroRecorder(QDialog):
     """Record a whole sequence — keys, chords and the pauses between them.
 
-    Produces Input Remapper macro text: key(KEY_A).wait(250).hold_keys(KEY_B, KEY_C)
+    Produces macro text: key(KEY_A).wait(250).hold_keys(KEY_B, KEY_C)
     """
 
     MIN_WAIT_MS = 40      # shorter gaps than this are just human imprecision
@@ -2486,28 +2067,26 @@ class MacroRecorder(QDialog):
 
 
 class PresetEditor(QDialog):
-    """Edit an Input Remapper preset's mappings.
+    """Edit a preset's mappings.
 
-    Only the fields worth touching day to day are shown. Anything else already
-    on a mapping (release_timeout, deadzone, gain, …) is carried through
-    untouched on save rather than being editable here — Input Remapper's own GUI
-    is the place for those.
+    Anything else stored on a mapping (per-mapping settings, a name) is carried
+    through untouched on save.
     """
 
     def __init__(self, device, preset, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Edit preset")
-        self.api = import_remapper()
         self.device = device
         self.preset_name = preset
         self.mappings = []
         self.loading = False
-        self.manual_targets = set()
 
         # Remapping is paused only while actually recording — see
         # pause_for_recording(). Leaving it running the rest of the time means
         # the preset can be tried out without closing the editor.
-        self.switcher_was_up = False
+        self.switcher_was_up = False      # "engine was paused by us"
+        self.load_notes = []
+        self.preset_extra = {}
 
         layout = QVBoxLayout(self)
         paused = QLabel(
@@ -2516,11 +2095,6 @@ class PresetEditor(QDialog):
             "preset out with this window open.</span>")
         paused.setWordWrap(True)
         layout.addWidget(paused)
-        if not self.api:
-            layout.addWidget(QLabel(
-                "Input Remapper's Python package could not be imported, so presets "
-                "cannot be edited here."))
-            return
 
         top = QHBoxLayout()
         top.addWidget(QLabel("Device:"))
@@ -2650,76 +2224,6 @@ class PresetEditor(QDialog):
         # back out when the time changes or the box is unticked.
         self.press_applied = None
 
-        combos = QHBoxLayout()
-        combos.addWidget(QLabel("Sends to:"))
-        self.target_combo = QComboBox()
-        self.target_combo.addItems([e.value for e in self.api["KnownUinput"]])
-        self.target_combo.setToolTip(
-            "Detected from the output: keyboard keys send to the keyboard, mouse "
-            "buttons to the mouse, a mix to both. Choosing one yourself stops it "
-            "being adjusted for this mapping.")
-        self.target_combo.currentTextChanged.connect(lambda _t: self.pull_form())
-        # activated fires only on real user interaction, not programmatic changes.
-        self.target_combo.activated.connect(self.target_chosen_manually)
-        combos.addWidget(self.target_combo, 1)
-        self.target_note = QLabel()
-        combos.addWidget(self.target_note)
-        combos.addWidget(QLabel("Type:"))
-        self.type_combo = QComboBox()
-        self.type_combo.addItems(["(auto)"] + [e.value for e in self.api["MappingType"]])
-        self.type_combo.currentTextChanged.connect(lambda _t: self.pull_form())
-        combos.addWidget(self.type_combo, 1)
-        inner.addLayout(combos)
-
-        # Analog only matters for axis mappings (a thumbstick driving the cursor
-        # or the wheel), and its tuning knobs are useless without it — so the
-        # whole lot lives together and only appears when Type is analog.
-        self.analog_group = QGroupBox("Analog output — advanced")
-        analog_layout = QVBoxLayout(self.analog_group)
-        analog_layout.addWidget(QLabel(
-            "<i>For axis mappings: the input's movement drives a continuous "
-            "output instead of a keypress. Leave the Output field empty.</i>"))
-
-        axis = QHBoxLayout()
-        axis.addWidget(QLabel("Event type:"))
-        self.output_type = QComboBox()
-        self.output_type.setEditable(True)
-        self.output_type.addItems(["", "2  (EV_REL — relative, e.g. mouse/wheel)",
-                                   "3  (EV_ABS — absolute, e.g. joystick)"])
-        self.output_type.currentTextChanged.connect(lambda _t: self.pull_form())
-        axis.addWidget(self.output_type, 1)
-        axis.addWidget(QLabel("code:"))
-        self.output_code = QComboBox()
-        self.output_code.setEditable(True)
-        self.output_code.addItems(["", "0  (X)", "1  (Y)", "8  (wheel)",
-                                   "6  (horizontal wheel)"])
-        self.output_code.currentTextChanged.connect(lambda _t: self.pull_form())
-        axis.addWidget(self.output_code, 1)
-        analog_layout.addLayout(axis)
-
-        self.analog_fields = {}
-        for name, hint in (
-            ("deadzone", "ignore movement smaller than this (0–1)"),
-            ("gain", "output speed multiplier"),
-            ("expo", "curve: 0 is linear, higher is finer near the centre"),
-            ("rel_rate", "events per second for relative output"),
-            ("rel_to_abs_input_cutoff", "input speed treated as full deflection"),
-        ):
-            if name not in self.api["UIMapping"].__fields__:
-                continue
-            line = QHBoxLayout()
-            label = QLabel(name.replace("_", " ") + ":")
-            label.setMinimumWidth(160)
-            line.addWidget(label)
-            widget = QLineEdit()
-            widget.setPlaceholderText(hint)
-            widget.textEdited.connect(lambda _t: self.pull_form())
-            self.analog_fields[name] = widget
-            line.addWidget(widget, 1)
-            analog_layout.addLayout(line)
-
-        inner.addWidget(self.analog_group)
-
         self.error_label = QLabel()
         self.error_label.setWordWrap(True)
         inner.addWidget(self.error_label)
@@ -2734,8 +2238,8 @@ class PresetEditor(QDialog):
         keep_open = buttons.addButton("Save && Apply",
                                       QDialogButtonBox.ButtonRole.ApplyRole)
         keep_open.setToolTip(
-            "Write the preset and apply it, then carry on editing. Remapping "
-            "stays paused while this window is open.")
+            "Write the preset — and re-apply it if it is the one in use — then "
+            "carry on editing.")
         keep_open.clicked.connect(lambda: self.save(close_after=False))
         buttons.accepted.connect(lambda: self.save(close_after=True))
         buttons.rejected.connect(self.reject)
@@ -2766,13 +2270,22 @@ class PresetEditor(QDialog):
         self.preset_name = preset
         path = PRESET_DIR / self.device / f"{preset}.json"
         self.mappings = []
+        self.load_notes = []
         try:
-            loaded = self.api["new_preset"](path)
-            loaded.load()
-            self.mappings = collapse_mirrored(self.api["preset_mappings"](loaded))
-        except Exception as exc:
-            self.error_label.setText(f"<span style='color:#d13438'>{exc}</span>")
+            data, self.load_notes = read_preset(path, self.device)
+            for entry in data.get("mappings") or []:
+                try:
+                    self.mappings.append(EditMapping.from_data(entry))
+                except ENGINE.MacroError as exc:
+                    self.load_notes.append(f"a mapping was left out: {exc}")
+            self.preset_extra = {k: v for k, v in data.items()
+                                 if k not in ("format", "version", "device", "mappings")}
+        except (OSError, ValueError) as exc:
+            self.load_notes = [str(exc)]
         self.refresh_list()
+        if self.load_notes:
+            self.error_label.setText(
+                "<span style='color:#c07000'>" + "<br>".join(self.load_notes) + "</span>")
 
     def refresh_list(self, select=0):
         self.list.blockSignals(True)
@@ -2793,12 +2306,7 @@ class PresetEditor(QDialog):
                               for c in mapping.input_combination)
         else:
             keys = "(press Record…)"
-        if mapping.output_symbol:
-            output = mapping.output_symbol
-        elif mapping.output_type is not None or mapping.output_code is not None:
-            output = event_label(mapping.output_type, mapping.output_code)
-        else:
-            output = "(not set)"
+        output = mapping.output_symbol or "(not set)"
         return f"{keys}   →   {output}"
 
     # ---------- form ----------
@@ -2813,8 +2321,7 @@ class PresetEditor(QDialog):
         self.loading = True
         enabled = mapping is not None
         for widget in (self.input_field, self.output_field, self.record_input,
-                       self.record_output, self.target_combo, self.type_combo,
-                       self.output_type, self.output_code, self.hold_check,
+                       self.record_output, self.hold_check,
                        self.loop_mode_combo, self.record_key, self.press_check):
             widget.setEnabled(enabled)
         if mapping is None:
@@ -2843,73 +2350,8 @@ class PresetEditor(QDialog):
         self.press_field.setText(
             "" if self.press_applied is None else str(self.press_applied))
         self.press_field.setEnabled(self.press_applied is not None)
-        self.target_combo.setCurrentText(mapping.target_uinput or "keyboard")
-        # mapping_type comes back as an enum or a plain string depending on how
-        # the preset was written, so accept either.
-        mapping_type = mapping.mapping_type
-        self.type_combo.setCurrentText(
-            getattr(mapping_type, "value", mapping_type) or "(auto)")
-        self.set_numeric_combo(self.output_type, mapping.output_type)
-        self.set_numeric_combo(self.output_code, mapping.output_code)
-        for name, widget in self.analog_fields.items():
-            value = getattr(mapping, name, None)
-            widget.setText("" if value is None else str(value))
         self.loading = False
-        self.target_note.setText(
-            "<i>set by hand</i>" if id(mapping) in self.manual_targets else "<i>auto</i>")
-        self.update_analog_visibility()
         self.validate_mapping()
-
-    def target_chosen_manually(self, _index):
-        """Remember that this mapping's target was set by hand, and leave it be."""
-        mapping = self.current()
-        if mapping is not None:
-            self.manual_targets.add(id(mapping))
-            self.target_note.setText("<i>set by hand</i>")
-
-    def auto_target(self, mapping):
-        """Point the mapping at whichever virtual device suits its output."""
-        if mapping is None or id(mapping) in self.manual_targets:
-            return
-        detected = detect_target(mapping.output_symbol, mapping.output_type,
-                                 mapping.output_code)
-        if not detected or detected == mapping.target_uinput:
-            self.target_note.setText("<i>auto</i>" if detected else "")
-            return
-        try:
-            mapping.target_uinput = detected
-        except Exception:
-            return
-        self.target_combo.blockSignals(True)
-        self.target_combo.setCurrentText(detected)
-        self.target_combo.blockSignals(False)
-        self.target_note.setText("<i>auto</i>")
-
-    def set_numeric_combo(self, combo, value):
-        """Show the labelled entry matching a numeric value, or the bare number."""
-        combo.blockSignals(True)
-        if value is None:
-            combo.setCurrentText("")
-        else:
-            for index in range(combo.count()):
-                if leading_int(combo.itemText(index)) == value:
-                    combo.setCurrentIndex(index)
-                    break
-            else:
-                combo.setCurrentText(str(value))
-        combo.blockSignals(False)
-
-    def update_analog_visibility(self):
-        """Only show the analog block when it's actually in play.
-
-        Shown when the mapping type is analog, or when the mapping already
-        carries analog values — never hide something that is in use.
-        """
-        mapping = self.current()
-        in_use = mapping is not None and (
-            mapping.output_type is not None or mapping.output_code is not None)
-        self.analog_group.setVisible(
-            self.type_combo.currentText() == "analog" or in_use)
 
     @guard
     def pull_form(self):
@@ -2920,31 +2362,7 @@ class PresetEditor(QDialog):
         if mapping is None:
             return
 
-        def assign(field, value):
-            try:
-                setattr(mapping, field, value)
-            except Exception:
-                pass  # pydantic rejected it; validate_mapping() reports why
-
-        assign("output_symbol", self.output_field.text().strip() or None)
-        assign("target_uinput", self.target_combo.currentText())
-        chosen = self.type_combo.currentText()
-        assign("mapping_type", None if chosen == "(auto)" else chosen)
-        for field, widget in (("output_type", self.output_type),
-                              ("output_code", self.output_code)):
-            assign(field, leading_int(widget.currentText()))
-        for name, widget in self.analog_fields.items():
-            text = widget.text().strip()
-            if not text:
-                continue
-            try:
-                default = self.api["UIMapping"].__fields__[name].default
-                assign(name, int(float(text)) if isinstance(default, int)
-                       and not isinstance(default, bool) else float(text))
-            except (ValueError, KeyError):
-                pass
-        self.update_analog_visibility()
-        self.auto_target(mapping)
+        mapping.output_symbol = self.output_field.text().strip() or None
         row = self.list.currentRow()
         if 0 <= row < self.list.count():
             self.list.blockSignals(True)
@@ -2965,7 +2383,7 @@ class PresetEditor(QDialog):
                 "<span style='color:#c07000'>New mapping — press <b>Record…</b> "
                 "next to Input to assign a key, then set an output.</span>")
             return
-        if not (mapping.output_symbol or mapping.output_type is not None):
+        if not mapping.output_symbol:
             self.error_label.setText(
                 "<span style='color:#c07000'>Now set an output — type a key name "
                 "or press <b>Record…</b> next to Output.</span>")
@@ -2978,7 +2396,7 @@ class PresetEditor(QDialog):
                 "Map something in this preset to <tt>BTN_LEFT</tt> first.</span>")
             return
 
-        detail = self.api["mapping_problem"](mapping)
+        detail = mapping.problem()
         if detail:
             self.error_label.setText(
                 f"<span style='color:#d13438'>⚠ {detail}</span>")
@@ -3009,9 +2427,9 @@ class PresetEditor(QDialog):
         self.pause_for_recording()
         try:
             recorder = Recorder(
-                [path for path, _h in nodes], "Record input",
+                nodes, "Record input",
                 f"Press the key (or several at once) on <b>{self.device}</b>.<br><br>"
-                "Injection is paused while recording, and resumes when you're done."
+                "Remapping is paused while recording, and resumes when you're done."
                 "<br><br><i>This device is captured exclusively, so if it's a mouse "
                 "its pointer pauses — press Esc to cancel.</i>",
                 combination=True, parent=self)
@@ -3020,12 +2438,14 @@ class PresetEditor(QDialog):
             self.resume_remapping()
 
         if accepted and recorder.result_keys:
-            configs = [self.api["InputConfig"](type=t, code=c, origin_hash=h)
-                       for t, c, h in recorder.result_keys]
-            try:
-                mapping.input_combination = self.api["InputCombination"](configs)
-            except Exception as exc:
-                QMessageBox.warning(self, "Could not set input", str(exc))
+            keys = [InputKey(c) for t, c, _h in recorder.result_keys if t == 1]
+            if len(keys) != len(recorder.result_keys):
+                QMessageBox.warning(
+                    self, "Only keys and buttons",
+                    "Only keys and buttons can be inputs for now; the axis or "
+                    "wheel movement that was recorded has been left out.")
+            if keys:
+                mapping.input_combination = keys
             if uses_left_click_input(mapping):
                 QMessageBox.warning(
                     self, "That's the left mouse button",
@@ -3205,9 +2625,7 @@ class PresetEditor(QDialog):
 
     @guard
     def add_mapping(self):
-        # Seed the target so a new row isn't invalid on two counts at once.
-        mapping = self.api["UIMapping"](target_uinput="keyboard")
-        self.mappings.append(mapping)
+        self.mappings.append(EditMapping())
         self.refresh_list(select=len(self.mappings) - 1)
         self.list.setCurrentRow(len(self.mappings) - 1)
 
@@ -3219,32 +2637,28 @@ class PresetEditor(QDialog):
         del self.mappings[row]
         self.refresh_list(select=max(0, row - 1))
 
-    def pause_for_recording(self):
-        """Stop remapping for the duration of a recording.
+    # A recording can't outlast this; if the GUI dies mid-recording the engine
+    # resumes by itself rather than leaving every device unmapped.
+    PAUSE_LIMIT_S = 600
 
-        A device with an active preset has its node grabbed, so its keys would
-        arrive already translated — press "1" on a mapped keypad and you would
-        record whatever it currently emits. The switcher has to stop too, since
-        it re-applies the profile every few seconds.
+    def pause_for_recording(self):
+        """Have the engine let go of every device for the length of a recording.
+
+        A device with an active preset is grabbed, so its keys would arrive
+        already translated — press "1" on a mapped keypad and you would record
+        whatever it currently emits. The engine keeps its presets while paused
+        (the switcher can keep running), and takes the devices back on resume.
         """
-        self.switcher_was_up = (
-            systemctl("is-active", SERVICE, check_output=True) == "active")
-        if self.switcher_was_up:
-            systemctl("stop", SERVICE)
-        stop_injections()
+        self.switcher_was_up = bool(
+            engine_send("pause", seconds=self.PAUSE_LIMIT_S).get("ok"))
         # No sleep here on purpose — the recorder retries its grabs for a second,
-        # so it starts as soon as the daemon has actually let go instead of
-        # always paying a fixed wait.
+        # so it starts as soon as the engine has actually let go.
 
     def resume_remapping(self):
-        """Start the switcher again — whatever way this window was dismissed.
-
-        Restarting it is also what re-applies the current profile, since its
-        last-applied cache dies with the process.
-        """
+        """Resume remapping — whatever way this window was dismissed."""
         if getattr(self, "switcher_was_up", False):
             self.switcher_was_up = False
-            systemctl("start", SERVICE)
+            engine_send("resume")
 
     def closeEvent(self, event):
         self.resume_remapping()
@@ -3266,7 +2680,7 @@ class PresetEditor(QDialog):
             answer = QMessageBox.question(
                 self, "Incomplete mappings",
                 f"{len(invalid)} mapping(s) are incomplete and will not be saved "
-                f"(first problem: {self.api['mapping_problem'](invalid[0])}).\n\nSave the rest?")
+                f"(first problem: {invalid[0].problem()}).\n\nSave the rest?")
             if answer != QMessageBox.StandardButton.Yes:
                 return
 
@@ -3278,7 +2692,7 @@ class PresetEditor(QDialog):
                         "in it produces a left click.")
             box.setInformativeText(
                 "While it's applied you would not be able to click anything — "
-                "including this window, or Input Remapper, to undo it.\n\n"
+                "including this window, to undo it.\n\n"
                 "Recovering usually means a keyboard-only session or editing the "
                 "preset file by hand.\n\n"
                 "Add a mapping whose output is BTN_LEFT, or map left click to "
@@ -3300,27 +2714,21 @@ class PresetEditor(QDialog):
             except OSError:
                 pass
 
-        duplicates = []
+        duplicates, entries, seen = [], [], set()
+        for mapping in self.mappings:
+            if not mapping.is_valid():
+                continue
+            key = frozenset(k.code for k in mapping.input_combination)
+            if key in seen:
+                duplicates.append(" + ".join(key_name(k.code)
+                                             for k in mapping.input_combination))
+                continue
+            seen.add(key)
+            entries.append(mapping.to_data())
+        data = dict(self.preset_extra, **ENGINE.new_preset(self.device, entries))
         try:
-            preset = self.api["new_preset"](path)
-            # empty(), not clear() — clear() also drops Preset.path, after which
-            # save() silently does nothing.
-            preset.empty()
-            for mapping in self.mappings:
-                if not mapping.is_valid():
-                    continue
-                try:
-                    preset.add(mapping)
-                except KeyError:
-                    duplicates.append(
-                        " + ".join(key_name(c.code) for c in mapping.input_combination))
-            preset.save()
-            # Expansion is a storage detail: everything above this line works
-            # with one mapping per key, and save() fans it out across the
-            # device's nodes so whichever one emits after a reboot still
-            # matches. See mirror_preset_data.
-            mirror_preset_file(path, self.device)
-        except Exception as exc:
+            ENGINE.write_preset(path, data)
+        except OSError as exc:
             QMessageBox.critical(self, "Could not save", str(exc))
             return
 
@@ -3334,8 +2742,11 @@ class PresetEditor(QDialog):
                 "These inputs are mapped more than once; only the first was kept:\n\n"
                 + "\n".join(f"  • {d}" for d in duplicates))
 
-        parent = self.parent()
-        note = parent.run_reload() if hasattr(parent, "run_reload") else ""
+        # The engine reads a preset when it is applied, so a saved change only
+        # takes effect at once if this preset is the one currently in use.
+        note = ""
+        if active_preset(self.device) == self.preset_name:
+            _ok, note = apply_now(self.device, self.preset_name)
 
         if close_after:
             QMessageBox.information(
@@ -3345,22 +2756,21 @@ class PresetEditor(QDialog):
             return
 
         # Staying open: reload the preset so the list reflects what is now on
-        # disk rather than drifting from it. Remapping stays running, so the
+        # disk rather than drifting from it. Remapping keeps running, so the
         # change can be tried out straight away.
         row = self.list.currentRow()
         self.preset_changed(self.preset_name)
         if 0 <= row < self.list.count():
             self.list.setCurrentRow(row)
         self.error_label.setText(
-            f"<span style='color:#2e7d32'>✓ saved “{self.preset_name}” — "
-            "carry on editing</span>")
+            f"<span style='color:#2e7d32'>✓ saved “{self.preset_name}”"
+            + (f" and {note}" if note else "") + " — carry on editing</span>")
 
 
 class MacroEdit(QPlainTextEdit):
     """The output box: multi-line, but still answers text()/setText().
 
-    A macro of any size is unreadable squeezed onto one line — Input Remapper's
-    own editor is multi-line for the same reason. Keeping the QLineEdit API
+    A macro of any size is unreadable squeezed onto one line. Keeping the QLineEdit API
     means the rest of the editor doesn't have to know the difference.
     """
 
@@ -3399,43 +2809,6 @@ class NoScrollComboBox(QComboBox):
             super().wheelEvent(event)
         else:
             event.ignore()
-
-
-class PresetCell(QWidget):
-    """A preset dropdown with an edit button beside it.
-
-    Presents the same currentText/currentTextChanged surface as the plain
-    QComboBox it replaces, so the table code doesn't need to care.
-    """
-
-    def __init__(self, presets, value, on_edit):
-        super().__init__()
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(2)
-
-        self.combo = NoScrollComboBox()
-        self.combo.setEditable(True)
-        items = list(presets)
-        if value and value not in items:
-            items.append(value)
-        self.combo.addItems(items)
-        self.combo.setCurrentText(value)
-        layout.addWidget(self.combo, 1)
-
-        self.edit_button = QToolButton()
-        self.edit_button.setText("✎")
-        self.edit_button.setToolTip("Edit this preset's keys")
-        self.edit_button.clicked.connect(lambda: on_edit(self))
-        layout.addWidget(self.edit_button)
-
-        self.currentTextChanged = self.combo.currentTextChanged
-
-    def currentText(self):
-        return self.combo.currentText()
-
-    def setCurrentText(self, text):
-        self.combo.setCurrentText(text)
 
 
 class SteamPicker(QDialog):
@@ -3479,13 +2852,12 @@ class SteamPicker(QDialog):
         layout.addWidget(self.create_presets)
 
         self.reload_after = QCheckBox(
-            "Save config.txt afterwards and restart Input Remapper + the auto-switch "
-            "service, so the new mappings apply straight away")
+            "Save config.txt afterwards and restart the auto-switch service, so the "
+            "new mappings apply straight away")
         self.reload_after.setChecked(True)
         self.reload_after.setToolTip(
-            "Input Remapper only sees preset files that existed when it started, and "
-            "the switcher re-reads config.txt on start — so the file has to be written "
-            "before either is restarted.")
+            "The switcher re-reads config.txt only once a minute, so it is saved "
+            "and the switcher restarted.")
         layout.addWidget(self.reload_after)
 
         buttons = QDialogButtonBox(
@@ -3572,967 +2944,1064 @@ class SteamPicker(QDialog):
         super().accept()
 
 
-class FixAssignmentsDialog(QDialog):
-    """Show presets whose mappings point at a device node that no longer exists."""
+# ---------------- main window: theme ----------------
+#
+# Its own dark look, the same on every desktop: rounded cards, one accent
+# colour (settings.conf `accent=#rrggbb`, or --accent), keys that glow when
+# mapped.
 
-    def __init__(self, findings, problems, parent=None):
+def accent_setting():
+    for i, arg in enumerate(sys.argv):
+        if arg.startswith("--accent="):
+            return arg.split("=", 1)[1]
+        if arg == "--accent" and i + 1 < len(sys.argv):
+            return sys.argv[i + 1]
+    return SETTINGS.get("accent") or "#4C8DFF"
+
+
+ACCENT = QColor(accent_setting())
+if not ACCENT.isValid():
+    ACCENT = QColor("#4C8DFF")
+BG, SURFACE, RAISED, BORDER = "#111317", "#171a1f", "#1f232a", "#2a2f38"
+TEXT, MUTED, GOOD, WARN, BAD = "#e6e8eb", "#8b93a1", "#3fb950", "#d29922", "#f85149"
+LAYOUT_DIR = CONFIG_FILE.parent / "layouts"
+
+
+def accent_rgba(alpha):
+    return f"rgba({ACCENT.red()},{ACCENT.green()},{ACCENT.blue()},{alpha})"
+
+
+def app_stylesheet():
+    a, soft = ACCENT.name(), accent_rgba(46)
+    return f"""
+    * {{ font-size: 10.5pt; color: {TEXT}; }}
+    QMainWindow, QDialog, QMessageBox, QInputDialog {{ background: {BG}; }}
+    QWidget#Page {{ background: {BG}; }}
+    #Sidebar {{ background: {SURFACE}; border-right: 1px solid {BORDER}; }}
+    #Panel {{ background: {SURFACE}; border-left: 1px solid {BORDER}; }}
+    #Card {{ background: {RAISED}; border: 1px solid {BORDER}; border-radius: 10px; }}
+    QGroupBox {{ background: {RAISED}; border: 1px solid {BORDER}; border-radius: 10px;
+                 margin-top: 14px; padding: 10px; }}
+    QGroupBox::title {{ subcontrol-origin: margin; left: 12px; padding: 0 4px; color: {MUTED}; }}
+    QLabel#H1 {{ font-size: 17pt; font-weight: 600; }}
+    QLabel#H2 {{ font-size: 13pt; font-weight: 600; }}
+    QLabel#Section {{ color: {MUTED}; font-size: 8.5pt; font-weight: 700;
+                      letter-spacing: 1px; padding: 14px 14px 4px 14px; }}
+    QLabel#Muted {{ color: {MUTED}; }}
+    QLabel#Chip, QPushButton#Chip {{ background: {RAISED}; border: 1px solid {BORDER};
+                   border-radius: 11px; padding: 2px 10px; color: {MUTED}; }}
+    QPushButton#Chip:hover {{ border-color: {a}; color: {TEXT}; }}
+    QLabel#Banner {{ background: {soft}; border: 1px solid {a}; border-radius: 8px;
+                     padding: 6px 10px; }}
+    QFrame#Banner {{ background: {soft}; border: 1px solid {a}; border-radius: 8px; }}
+    QListWidget {{ background: transparent; border: none; outline: none; }}
+    QListWidget::item {{ border-radius: 8px; padding: 8px 10px; margin: 1px 8px; }}
+    QListWidget::item:hover {{ background: {RAISED}; }}
+    QListWidget::item:selected {{ background: {soft}; color: {TEXT}; }}
+    QPushButton, QToolButton {{ background: {RAISED}; border: 1px solid {BORDER};
+                   border-radius: 8px; padding: 6px 14px; }}
+    QPushButton:hover, QToolButton:hover {{ border-color: {a}; }}
+    QPushButton:pressed {{ background: {BORDER}; }}
+    QPushButton:checked {{ background: {soft}; border-color: {a}; }}
+    QPushButton:disabled {{ color: {MUTED}; border-color: {RAISED}; }}
+    QPushButton::menu-indicator {{ width: 0; }}
+    QPushButton#Primary {{ background: {a}; border: none; color: white; font-weight: 600; }}
+    QPushButton#Primary:hover {{ background: {ACCENT.lighter(115).name()}; }}
+    QPushButton#Primary:disabled {{ background: {BORDER}; color: {MUTED}; }}
+    QPushButton#Ghost {{ background: transparent; border: none; color: {MUTED}; padding: 4px 8px; }}
+    QPushButton#Ghost:hover {{ color: {TEXT}; }}
+    QPushButton#Ghost:disabled {{ color: {BORDER}; }}
+    QPushButton#Danger:hover {{ border-color: {BAD}; color: {BAD}; }}
+    QLineEdit, QComboBox, QSpinBox {{ background: {RAISED}; border: 1px solid {BORDER};
+                           border-radius: 8px; padding: 5px 10px; }}
+    QLineEdit:focus, QComboBox:hover, QSpinBox:hover {{ border-color: {a}; }}
+    QLineEdit[bad="true"], QComboBox[bad="true"] {{ border-color: {BAD}; }}
+    QComboBox QAbstractItemView {{ background: {RAISED}; border: 1px solid {BORDER};
+                                   selection-background-color: {soft}; }}
+    QPlainTextEdit, QTableWidget {{ background: {BG}; border: 1px solid {BORDER};
+                      border-radius: 8px; padding: 6px; selection-background-color: {a}; }}
+    QPlainTextEdit {{ font-family: monospace; }}
+    QPlainTextEdit:focus {{ border-color: {a}; }}
+    QHeaderView::section {{ background: {RAISED}; border: none; padding: 4px; color: {MUTED}; }}
+    QScrollArea {{ background: transparent; border: none; }}
+    QScrollArea > QWidget > QWidget {{ background: transparent; }}
+    QScrollBar:vertical, QScrollBar:horizontal {{ background: transparent; width: 10px; height: 10px; }}
+    QScrollBar::handle {{ background: {BORDER}; border-radius: 5px; min-height: 30px; min-width: 30px; }}
+    QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
+    QMenu {{ background: {RAISED}; border: 1px solid {BORDER}; border-radius: 8px; padding: 4px; }}
+    QMenu::item {{ padding: 6px 18px; border-radius: 6px; }}
+    QMenu::item:selected {{ background: {soft}; }}
+    QMenu::item:disabled {{ color: {MUTED}; }}
+    QMenu::separator {{ height: 1px; background: {BORDER}; margin: 4px 8px; }}
+    QToolTip {{ background: {RAISED}; color: {TEXT}; border: 1px solid {BORDER}; }}
+    QCheckBox::indicator {{ width: 16px; height: 16px; border-radius: 4px;
+                            border: 1px solid {BORDER}; background: {RAISED}; }}
+    QCheckBox::indicator:checked {{ background: {a}; border-color: {a}; }}
+    QStatusBar {{ background: {SURFACE}; color: {MUTED}; border-top: 1px solid {BORDER}; }}
+    """
+
+
+def short_name(device):
+    """'Razer Razer Tartarus V2' -> 'Razer Tartarus V2' — vendors repeat."""
+    words = device.split()
+    if len(words) > 1 and words[0] == words[1]:
+        words = words[1:]
+    return " ".join(words).replace("Micro-Star INT'L CO., LTD. ", "")
+
+
+FRIENDLY_KEYS = {
+    "LEFTSHIFT": "Shift", "RIGHTSHIFT": "R Shift", "LEFTCTRL": "Ctrl",
+    "RIGHTCTRL": "R Ctrl", "LEFTALT": "Alt", "RIGHTALT": "AltGr", "LEFTMETA": "Super",
+    "RIGHTMETA": "R Super", "CAPSLOCK": "Caps", "SPACE": "Space", "ENTER": "Enter",
+    "BACKSPACE": "Bksp", "ESC": "Esc", "TAB": "Tab", "GRAVE": "`", "MINUS": "-",
+    "EQUAL": "=", "LEFTBRACE": "[", "RIGHTBRACE": "]", "SEMICOLON": ";",
+    "APOSTROPHE": "'", "BACKSLASH": "\\", "COMMA": ",", "DOT": ".", "SLASH": "/",
+    "UP": "↑", "DOWN": "↓", "LEFT": "←", "RIGHT": "→", "PAGEUP": "PgUp",
+    "PAGEDOWN": "PgDn", "DELETE": "Del", "INSERT": "Ins", "HOME": "Home", "END": "End",
+    "MIDDLE": "M click", "SIDE": "Side", "EXTRA": "Extra", "FORWARD": "Fwd",
+    "BACK": "Back",
+}
+
+
+def key_label(code):
+    """A short, readable name for a key: KEY_LEFTSHIFT -> Shift, BTN_SIDE -> Side."""
+    full = ENGINE.code_name(code)
+    name = full
+    for prefix in ("KEY_", "BTN_"):
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+            break
+    if full == "BTN_LEFT":
+        return "L click"
+    if full == "BTN_RIGHT":
+        return "R click"
+    if name.startswith("KP") and len(name) > 2:
+        return "Num " + FRIENDLY_KEYS.get(name[2:], name[2:].title())
+    return FRIENDLY_KEYS.get(name, name if len(name) <= 3 else name.title())
+
+
+def summarize_output(output):
+    """A few characters for a tile: what the key does, at a glance."""
+    text = (output or "").strip()
+    if not text:
+        return ""
+    if text.lower() == "disable":
+        return "off"
+    if "(" not in text:
+        parts = []
+        for part in text.split("+"):
+            code = ENGINE.symbol_code(part)
+            parts.append(key_label(code) if code else part.strip())
+        return "+".join(parts)
+    keys = re.findall(r"\b(?:KEY|BTN)_[A-Z0-9_]+", text)
+    first = key_label(ENGINE.symbol_code(keys[0])) if keys and ENGINE.symbol_code(keys[0]) \
+        else "macro"
+    more = "…" if len(set(keys)) > 1 else ""
+    icon = {"hold": "⟳ ", "toggle": "⇄ ", "turbo": "⚡"}.get(loop_mode_of(text), "")
+    return f"{icon}{first}{more}"
+
+
+def load_layout(device):
+    try:
+        return json.loads((LAYOUT_DIR / f"{device}.json").read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def save_layout(device, layout):
+    path = LAYOUT_DIR / f"{device}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(layout, indent=2, ensure_ascii=False))
+    tmp.replace(path)
+
+
+def grid_layout(device, codes, columns=5):
+    return {"device": device, "version": 1, "keys": [
+        {"code": ENGINE.code_name(c), "label": key_label(c),
+         "x": i % columns, "y": i // columns, "w": 1, "h": 1}
+        for i, c in enumerate(codes)]}
+
+
+def trigger_list(entry):
+    trigger = entry.get("trigger")
+    return [trigger] if isinstance(trigger, str) else list(trigger or [])
+
+
+class PauseEngine:
+    """The engine lets go of every device while we listen to one."""
+
+    def __init__(self, seconds=300):
+        self.seconds = seconds
+        self.paused = False
+
+    def __enter__(self):
+        self.paused = bool(engine_send("pause", seconds=self.seconds).get("ok"))
+        return self
+
+    def __exit__(self, *exc):
+        if self.paused:
+            self.paused = False
+            engine_send("resume")
+
+
+def clear_layout(layout):
+    while layout.count():
+        item = layout.takeAt(0)
+        widget = item.widget()
+        if widget is not None:
+            # Hidden now: deleteLater alone leaves the widget painted where it
+            # was until the event loop gets round to deleting it.
+            widget.hide()
+            widget.deleteLater()
+        elif item.layout():
+            clear_layout(item.layout())
+
+
+# ---------------- main window: key layout ----------------
+
+class KeyWatcher(QObject):
+    """Physical key presses on one device, whoever holds it.
+
+    While the engine has a node grabbed nobody else can read it, so the engine
+    streams that node's presses (`watch`); nodes it doesn't hold — no preset,
+    paused, or not needed by the preset — are read here directly, without a
+    grab. Both always run: a grabbed node simply delivers nothing to the direct
+    reader, and an ungrabbed one nothing to the engine, so there are no
+    duplicates to sort out.
+    """
+
+    key = pyqtSignal(int, int)       # code, 1 = down / 0 = up
+
+    def __init__(self, device, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Fix profile assignments")
-        self.resize(860, 520)
-        self.findings = findings
+        self.device = device
+        self.direct = {}             # path -> (InputDevice, QSocketNotifier)
+        self.sock = None
+        self.sock_note = None
+        self.buffer = b""
+        self.ensure()
+
+    def ensure(self):
+        """(Re)open whatever isn't open — called on every status refresh, so
+        a replugged device or a restarted engine is picked up by itself."""
+        from PyQt6.QtCore import QSocketNotifier
+        try:
+            import evdev
+        except ImportError:
+            return
+        for path in device_nodes(self.device):
+            if path in self.direct or not os.access(path, os.R_OK):
+                continue
+            try:
+                dev = evdev.InputDevice(path)
+            except OSError:
+                continue
+            note = QSocketNotifier(dev.fileno(), QSocketNotifier.Type.Read, self)
+            note.activated.connect(lambda _fd, p=path: self.read_direct(p))
+            self.direct[path] = (dev, note)
+        if self.sock is None:
+            self.connect_engine()
+
+    def connect_engine(self):
+        from PyQt6.QtCore import QSocketNotifier
+        import socket as socketlib
+        path = os.environ.get("AUTOSWITCH_ENGINE_SOCKET") or ENGINE.DEFAULT_SOCKET
+        try:
+            sock = socketlib.socket(socketlib.AF_UNIX, socketlib.SOCK_STREAM)
+            sock.settimeout(1)
+            sock.connect(path)
+            sock.sendall((json.dumps({"command": "watch", "device": self.device})
+                          + "\n").encode())
+            sock.setblocking(False)
+        except OSError:
+            return
+        self.sock = sock
+        self.buffer = b""
+        self.sock_note = QSocketNotifier(sock.fileno(), QSocketNotifier.Type.Read, self)
+        self.sock_note.activated.connect(self.read_engine)
+
+    def read_direct(self, path):
+        dev, note = self.direct.get(path, (None, None))
+        if dev is None:
+            return
+        try:
+            events = list(dev.read())
+        except OSError:               # unplugged: drop it, ensure() reopens it
+            note.setEnabled(False)
+            dev.close()
+            del self.direct[path]
+            return
+        for ev in events:
+            if ev.type == 1 and ev.value in (0, 1):
+                self.key.emit(ev.code, ev.value)
+
+    def read_engine(self):
+        try:
+            data = self.sock.recv(65536)
+        except BlockingIOError:
+            return
+        except OSError:
+            data = b""
+        if not data:                  # engine restarted or went away
+            self.close_engine()
+            return
+        self.buffer += data
+        while b"\n" in self.buffer:
+            line, self.buffer = self.buffer.split(b"\n", 1)
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if "code" in msg:
+                self.key.emit(int(msg["code"]), int(msg["value"]))
+
+    def close_engine(self):
+        if self.sock_note:
+            self.sock_note.setEnabled(False)
+            self.sock_note = None
+        if self.sock:
+            self.sock.close()
+            self.sock = None
+
+    def stop(self):
+        self.close_engine()
+        for dev, note in self.direct.values():
+            note.setEnabled(False)
+            dev.close()
+        self.direct.clear()
+
+
+class KeyCanvas(QWidget):
+    """A device's keys as tiles; in arrange mode they can be dragged."""
+
+    selected = pyqtSignal(int)
+    changed = pyqtSignal()
+
+    UNIT, GAP, PAD = 66, 8, 18
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.layout_data = {"keys": []}
+        self.mapped = {}            # code -> summary text
+        self.problems = set()       # codes whose mapping won't load
+        self.current = None
+        self.arrange = False
+        self.hover = None
+        self.drag = None            # (tile, offset)
+        self.flashes = {}           # code -> time of last press
+        self.held = set()           # codes physically down right now
+        self.setMouseTracking(True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.flash_timer = QTimer(self, interval=40, timeout=self._tick)
+
+    def tiles(self):
+        return self.layout_data.get("keys", [])
+
+    def tile_code(self, tile):
+        return ENGINE.symbol_code(tile.get("code")) or 0
+
+    def rect_for(self, tile):
+        u, g, p = self.UNIT, self.GAP, self.PAD
+        return QRectF(p + tile["x"] * (u + g), p + tile["y"] * (u + g),
+                      tile["w"] * u + (tile["w"] - 1) * g,
+                      tile["h"] * u + (tile["h"] - 1) * g)
+
+    def sizeHint(self):
+        right = bottom = 0
+        for tile in self.tiles():
+            r = self.rect_for(tile)
+            right, bottom = max(right, r.right()), max(bottom, r.bottom())
+        extra = (self.UNIT + self.GAP) * 2 if self.arrange else 0
+        return QSize(int(right + self.PAD + extra), int(bottom + self.PAD + extra))
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
+
+    def set_layout(self, layout):
+        self.layout_data = layout or {"keys": []}
+        self.updateGeometry()
+        self.update()
+
+    def tile_at(self, pos):
+        for tile in reversed(self.tiles()):
+            if self.rect_for(tile).contains(pos):
+                return tile
+        return None
+
+    def flash(self, code):
+        self.flashes[code] = time.monotonic()
+        self.flash_timer.start()
+
+    def key_event(self, code, down):
+        """A physical press: glow while held, fade out after release."""
+        if down:
+            self.held.add(code)
+            self.flashes.pop(code, None)
+        else:
+            self.held.discard(code)
+            self.flash(code)
+        self.update()
+
+    def has_key(self, code):
+        return any(self.tile_code(t) == code for t in self.tiles())
+
+    def _tick(self):
+        now = time.monotonic()
+        self.flashes = {c: t for c, t in self.flashes.items() if now - t < 0.6}
+        if not self.flashes:
+            self.flash_timer.stop()
+        self.update()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if self.arrange:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(BORDER))
+            step = (self.UNIT + self.GAP) / 2
+            y = self.PAD
+            while y < self.height():
+                x = self.PAD
+                while x < self.width():
+                    p.drawEllipse(QPointF(x, y), 1.2, 1.2)
+                    x += step
+                y += step
+        now = time.monotonic()
+        for tile in self.tiles():
+            self.paint_tile(p, tile, now)
+
+    def paint_tile(self, p, tile, now):
+        code = self.tile_code(tile)
+        rect = self.rect_for(tile)
+        mapped = code in self.mapped
+        is_current = code == self.current
+        hovered = tile is self.hover
+        broken = code in self.problems
+        flash = 1.0 if code in self.held else \
+            max(0.0, 1 - (now - self.flashes[code]) / 0.6) if code in self.flashes else 0
+
+        path = QPainterPath()
+        path.addRoundedRect(rect, 11, 11)
+        if mapped or is_current or flash:       # soft glow
+            for spread, alpha in ((7, 18), (4, 30), (2, 46)):
+                glow = QColor(BAD if broken else ACCENT)
+                glow.setAlpha(min(255, int(alpha * (1.6 if is_current else 1) + 120 * flash)))
+                p.setPen(QPen(glow, spread))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawPath(path)
+
+        grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+        if mapped:
+            top, bottom = QColor(ACCENT).darker(330), QColor(ACCENT).darker(420)
+        else:
+            top, bottom = QColor("#23272f"), QColor("#1c1f25")
+        if hovered or is_current:
+            top, bottom = top.lighter(125), bottom.lighter(120)
+        if flash:
+            top = QColor(ACCENT).darker(int(200 - 80 * flash))
+        grad.setColorAt(0, top)
+        grad.setColorAt(1, bottom)
+        border = QColor(BAD if broken else ACCENT if (mapped or is_current) else BORDER)
+        if mapped and not is_current:
+            border.setAlpha(150)
+        p.setPen(QPen(border, 2.2 if is_current else 1.2))
+        p.setBrush(QBrush(grad))
+        p.drawPath(path)
+
+        inner = rect.adjusted(8, 6, -8, -6)
+        label = tile.get("label") or key_label(code)
+        metrics_width = int(inner.width())
+        if mapped:
+            small = QFont(self.font()); small.setPointSizeF(7.5)
+            p.setFont(small)
+            p.setPen(QColor(MUTED))
+            p.drawText(inner, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
+                       p.fontMetrics().elidedText(label, Qt.TextElideMode.ElideRight,
+                                                  metrics_width))
+            big = QFont(self.font()); big.setPointSizeF(10); big.setBold(True)
+            p.setFont(big)
+            p.setPen(QColor(TEXT))
+            p.drawText(inner.adjusted(0, 10, 0, 0), Qt.AlignmentFlag.AlignCenter,
+                       p.fontMetrics().elidedText(self.mapped[code],
+                                                  Qt.TextElideMode.ElideRight, metrics_width))
+        else:
+            f = QFont(self.font()); f.setPointSizeF(9.5)
+            p.setFont(f)
+            p.setPen(QColor(TEXT if hovered else MUTED))
+            p.drawText(inner, Qt.AlignmentFlag.AlignCenter,
+                       p.fontMetrics().elidedText(label, Qt.TextElideMode.ElideRight,
+                                                  metrics_width))
+
+    def mousePressEvent(self, event):
+        tile = self.tile_at(event.position())
+        if tile is None:
+            return
+        if event.button() == Qt.MouseButton.RightButton and self.arrange:
+            self.tile_menu(tile, event.globalPosition().toPoint())
+            return
+        self.current = self.tile_code(tile)
+        self.selected.emit(self.current)
+        if self.arrange and event.button() == Qt.MouseButton.LeftButton:
+            self.drag = (tile, event.position() - self.rect_for(tile).topLeft())
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        self.update()
+
+    def mouseMoveEvent(self, event):
+        if self.drag:
+            tile, offset = self.drag
+            step = self.UNIT + self.GAP
+            pos = event.position() - offset
+            x = max(0.0, round((pos.x() - self.PAD) / step * 2) / 2)
+            y = max(0.0, round((pos.y() - self.PAD) / step * 2) / 2)
+            if (x, y) != (tile["x"], tile["y"]):
+                tile["x"], tile["y"] = x, y
+                self.updateGeometry()
+                self.update()
+            return
+        tile = self.tile_at(event.position())
+        if tile is not self.hover:
+            self.hover = tile
+            self.setCursor(Qt.CursorShape.OpenHandCursor if (tile and self.arrange)
+                           else Qt.CursorShape.PointingHandCursor if tile
+                           else Qt.CursorShape.ArrowCursor)
+            self.update()
+
+    def mouseReleaseEvent(self, _event):
+        if self.drag:
+            self.drag = None
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+            self.changed.emit()
+
+    def leaveEvent(self, _event):
+        self.hover = None
+        self.update()
+
+    def tile_menu(self, tile, where):
+        menu = QMenu(self)
+        rename = menu.addAction("Rename label…")
+        widths = {menu.addAction(f"Width {w:g}"): w for w in (1, 1.5, 2, 3)}
+        menu.addSeparator()
+        heights = {menu.addAction(f"Height {h:g}"): h for h in (1, 2)}
+        menu.addSeparator()
+        remove = menu.addAction("Remove from layout")
+        chosen = menu.exec(where)
+        if chosen is None:
+            return
+        if chosen is rename:
+            text, ok = QInputDialog.getText(self, "Rename key", "Label:",
+                                            text=tile.get("label", ""))
+            if ok:
+                tile["label"] = text.strip() or key_label(self.tile_code(tile))
+        elif chosen in widths:
+            tile["w"] = widths[chosen]
+        elif chosen in heights:
+            tile["h"] = heights[chosen]
+        elif chosen is remove:
+            self.layout_data["keys"].remove(tile)
+        self.updateGeometry()
+        self.update()
+        self.changed.emit()
+
+
+class LearnDialog(QDialog):
+    """Press every key on the device once; each new one becomes a tile."""
+
+    def __init__(self, device, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"Learn layout — {short_name(device)}")
+        self.resize(720, 520)
+        self.device = device
+        self.codes = []
+        self.sources = []
+        self.notifiers = []
 
         layout = QVBoxLayout(self)
-        intro = QLabel(
-            "Input Remapper stamps every mapping with an ID for the exact input "
-            "device node it was recorded from. That ID is derived from the device's "
-            "reported capabilities, so a kernel, driver or firmware update can change "
-            "it — and mappings recorded before that keep pointing at a node that no "
-            "longer exists. The key still shows in Input Remapper, it just never "
-            "fires. Re-recording it by hand is the usual workaround; this does the "
-            "same thing to every affected mapping at once.")
-        intro.setWordWrap(True)
-        layout.addWidget(intro)
-
-        if problems:
-            note = QLabel("⚠ " + "<br>".join(problems))
-            note.setWordWrap(True)
-            note.setStyleSheet("color:#d13438")
-            layout.addWidget(note)
-
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(
-            ["Preset", "Broken mappings", "Repoint to", "Why that node"])
-        self.table.verticalHeader().setVisible(False)
-        header = self.table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for col in (1, 2, 3):
-            header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
-        layout.addWidget(self.table, 1)
-
-        for finding in findings:
-            r = self.table.rowCount()
-            self.table.insertRow(r)
-            item = QTableWidgetItem(f"{finding['preset']}   ({finding['device']})")
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(Qt.CheckState.Checked)
-            self.table.setItem(r, 0, item)
-            self.table.setItem(r, 1, QTableWidgetItem(str(finding["count"])))
-            self.table.setItem(r, 2, QTableWidgetItem(finding["node"]))
-            evidence = (f"{finding['evidence']} working mapping(s) already use it"
-                        if finding["evidence"] else "best capability match")
-            self.table.setItem(r, 3, QTableWidgetItem(evidence))
-
-        if not findings:
-            layout.addWidget(QLabel(
-                "<b>Nothing to fix</b> — every mapping points at a device that is "
-                "currently connected."))
-
-        layout.addWidget(QLabel(
-            "<b>Input Remapper and the auto-switch service are restarted "
-            "afterwards</b>, so the repaired presets are picked up immediately."))
-
-        layout.addWidget(QLabel(
-            f"<i>Originals are copied to {backup_dir()} first.</i>"))
-
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Fix selected")
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(bool(findings))
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
-
-    def selected(self):
-        return [f for r, f in enumerate(self.findings)
-                if self.table.item(r, 0).checkState() == Qt.CheckState.Checked]
-
-
-class MainWindow(QMainWindow):
-    def __init__(self):
-        super().__init__()
-        self.setWindowTitle(DISPLAY_NAME)
-        self.setToolTip(f"Editing {CONFIG_FILE}")
-        # Opens at the smallest size the layout allows (log collapsed); the
-        # table keeps enough height to be usable, and it's freely resizable.
-        self.devices = known_devices()
-        self.all_rows = []          # every mapping, all devices
-        self.current_device = ""    # the one the table is showing
-        self.declined_defaults = set()
-        self.loading_device = False
-        self.dirty = False
-        self.log_proc = None
-
-        splitter = QSplitter(Qt.Orientation.Vertical)
-        splitter.addWidget(self._build_mappings())
-        splitter.addWidget(self._build_service())
-        splitter.setStretchFactor(0, 3)
-        splitter.setStretchFactor(1, 1)
-        self.setCentralWidget(splitter)
-
-        self.status = self.statusBar()
-        self.load_config()
-        self.warn_about_other_configs()
-
-        self.table.setMinimumHeight(240)   # ~7 rows, so the minimum stays usable
-        smallest = self.minimumSizeHint()
-        self.setMinimumSize(smallest)      # dragging smaller would overlap widgets
-        self.resize(smallest)
-
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self.refresh_service_status)
-        self.timer.start(3000)
-        self.refresh_service_status()
-        self.start_log()
-
-    # ---------------- mappings ----------------
-
-    def _build_mappings(self):
-        box = QGroupBox("Profile mappings — checked top to bottom, first running "
-                        "process wins; DEFAULT applies when nothing else matches")
-        outer = QVBoxLayout(box)
-
-        device_bar = QHBoxLayout()
-        device_bar.addWidget(QLabel("<b>Device:</b>"))
-        self.device_selector = QComboBox()
-        self.device_selector.setMinimumWidth(320)
-        self.device_selector.setToolTip(
-            "Everything below applies to this device. Mappings for other devices "
-            "are kept, just hidden.")
-        self.device_selector.currentTextChanged.connect(self.device_selected)
-        device_bar.addWidget(self.device_selector)
-        self.device_count_label = QLabel()
-        device_bar.addWidget(self.device_count_label)
-        device_bar.addStretch(1)
-        outer.addLayout(device_bar)
-
-        self.table = QTableWidget(0, 2)
-        self.table.setHorizontalHeaderLabels(["Process", "Preset"])
-        self.table.verticalHeader().setVisible(False)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        header = self.table.horizontalHeader()
-        # Share the width between the two columns so there's no dead space,
-        # and let either be dragged from the divider.
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.table.itemChanged.connect(self.on_item_changed)
-        outer.addWidget(self.table, 1)
-
-        # A device with presets but no mappings would otherwise just show a
-        # blank table, which reads as "my presets are missing".
-        self.empty_label = QLabel()
-        self.empty_label.setWordWrap(True)
-        self.empty_label.setVisible(False)
-        outer.addWidget(self.empty_label)
-
-        delete = QShortcut(QKeySequence.StandardKey.Delete, self.table)
-        delete.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        delete.activated.connect(self.remove_row)
-
-        # On hover rather than permanently on screen. Worth keeping somewhere:
-        # the Device and Preset columns hold dropdowns, so clicking those does
-        # not select the row — which is genuinely surprising.
-        self.table.setToolTip(
-            "Click the <b>Process</b> column to select a row — the Device and "
-            "Preset columns are dropdowns, so clicking those won't select it.<br><br>"
-            "Ctrl+click or Shift+click for several, then <b>Remove selected</b> "
-            "(or press Delete).")
+        layout.setContentsMargins(22, 20, 22, 18)
+        layout.setSpacing(12)
+        title = QLabel("Press every key on the device", objectName="H2")
+        layout.addWidget(title)
+        hint = QLabel(
+            "Each key appears the first time you press it, in the order you press "
+            "them — go row by row and the grid comes out right. Pressing a key "
+            "again just flashes it. You can drag keys into place afterwards.<br>"
+            "Remapping is paused while this is open.", objectName="Muted")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
 
         row = QHBoxLayout()
-
-        # One entry point for the three ways of adding a mapping, rather than
-        # three buttons competing for space.
-        self.add_button = QPushButton("Add mapping")
-        add_menu = QMenu(self.add_button)
-
-        add_menu.addAction("From Steam library…", lambda: self.add_from_steam())
-        add_menu.addAction("From running process…", lambda: self.add_from_process())
-        add_menu.addSeparator()
-        add_menu.addAction("Manual", lambda: self.add_row())
-        self.add_button.setMenu(add_menu)
-        row.addWidget(self.add_button)
-
-        # The per-row ✎ only reaches presets a mapping already uses, so a device
-        # with no rows would otherwise be unreachable.
-        self.presets_button = QPushButton("Presets")
-        presets_menu = QMenu(self.presets_button)
-        presets_menu.aboutToShow.connect(
-            lambda: self.build_presets_menu(presets_menu))
-        self.presets_button.setMenu(presets_menu)
-        self.presets_button.setToolTip(
-            "Open, create and repair presets — for any device, including ones with "
-            "no mappings yet.")
-        row.addWidget(self.presets_button)
-
-        # Deliberately a button and not a menu entry: when a key is stuck you
-        # may not be able to type, so this has to be findable in one click.
-        self.unstick_button = QPushButton("Unstick keys…")
-        self.unstick_button.setToolTip(
-            "A key held while Input Remapper restarts never sends its release, "
-            "and stays down for the whole session — in every application. This "
-            "makes the device disconnect and come back, which clears it.")
-        self.unstick_button.clicked.connect(self.unstick_keys)
-        row.addWidget(self.unstick_button)
+        self.count = QLabel("0 keys", objectName="Chip")
+        row.addWidget(self.count)
         row.addStretch(1)
-        outer.addLayout(row)
+        row.addWidget(QLabel("Columns"))
+        self.columns = QSpinBox(minimum=1, maximum=24, value=5)
+        self.columns.valueChanged.connect(self.reflow)
+        row.addWidget(self.columns)
+        undo = QPushButton("Undo last")
+        undo.clicked.connect(self.undo)
+        row.addWidget(undo)
+        layout.addLayout(row)
 
-        # Row actions, kept compact so the window can be narrow.
-        row2 = QHBoxLayout()
-        for label, slot, tip in (
-            ("Duplicate", self.duplicate_row, "Duplicate the selected mapping(s)"),
-            ("Remove", self.remove_row, "Remove the selected mapping(s)  (Delete)"),
-        ):
-            btn = QPushButton(label)
-            btn.setToolTip(tip)
-            btn.clicked.connect(slot)
-            row2.addWidget(btn)
-        for label, delta, tip in (("\u2191", -1, "Move up"), ("\u2193", 1, "Move down")):
-            btn = QPushButton(label)
-            btn.setToolTip(tip)
-            btn.setFixedWidth(34)
-            btn.clicked.connect(lambda _c, d=delta: self.move_row(d))
-            row2.addWidget(btn)
-        row2.addSpacing(12)
-        self.warn_label = QLabel()
-        self.warn_label.setWordWrap(True)
-        row2.addWidget(self.warn_label, 1)
-        for label, slot in (("Reload from disk", self.reload_from_disk),
-                            ("Save config", self.save_config)):
-            btn = QPushButton(label)
-            btn.clicked.connect(slot)
-            row2.addWidget(btn)
-        outer.addLayout(row2)
-        return box
+        card = QFrame(objectName="Card")
+        inner = QVBoxLayout(card)
+        self.canvas = KeyCanvas()
+        scroll = QScrollArea(widgetResizable=True)
+        scroll.setWidget(self.canvas)
+        inner.addWidget(scroll)
+        layout.addWidget(card, 1)
 
-    def _preset_combo(self, device, value):
-        return PresetCell(presets_for(device), value, self.edit_preset_cell)
+        self.status = QLabel(objectName="Muted")
+        layout.addWidget(self.status)
 
-    def edit_preset_cell(self, cell):
-        """Open the editor on the preset belonging to this row."""
-        for r in range(self.table.rowCount()):
-            if self.table.cellWidget(r, 1) is cell:
-                self.open_preset_editor(self.current_device, self.rows()[r][2])
-                return
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        buttons.addWidget(cancel)
+        self.done_button = QPushButton("Done — arrange keys", objectName="Primary")
+        self.done_button.setEnabled(False)
+        self.done_button.clicked.connect(self.accept)
+        buttons.addWidget(self.done_button)
+        layout.addLayout(buttons)
 
-    def _wire_row(self, r):
-        self.table.cellWidget(r, 1).currentTextChanged.connect(
-            lambda _: self.mark_dirty())
+        self.pause = PauseEngine(600)
+        self.pause.__enter__()
+        QTimer.singleShot(150, self.open_devices)
 
-    def insert_row(self, r, proc, device, preset):
-        # `device` is accepted for call-site compatibility but the table is
-        # always scoped to the selected device.
-        self.table.blockSignals(True)
-        self.table.insertRow(r)
-        self.table.setItem(r, 0, QTableWidgetItem(proc))
-        self.table.setCellWidget(r, 1, self._preset_combo(
-            device or self.current_device, preset))
-        self.table.blockSignals(False)
-        self._wire_row(r)
-
-    def rewire_all(self):
-        for r in range(self.table.rowCount()):
+    def open_devices(self):
+        import evdev
+        from PyQt6.QtCore import QSocketNotifier
+        opened = pointer = 0
+        for path in device_nodes(self.device):
             try:
-                self.table.cellWidget(r, 1).currentTextChanged.disconnect()
-            except TypeError:
+                dev = evdev.InputDevice(path)
+            except OSError:
+                continue
+            caps = dev.capabilities()
+            if not caps.get(evdev.ecodes.EV_KEY):
+                dev.close()
+                continue
+            # Grabbing the node that moves the pointer would freeze the mouse;
+            # its buttons still arrive without a grab (and still click).
+            if evdev.ecodes.EV_REL in caps:
+                pointer += 1
+            else:
+                for _ in range(20):
+                    try:
+                        dev.grab()
+                        break
+                    except OSError:
+                        time.sleep(0.05)
+            note = QSocketNotifier(dev.fileno(), QSocketNotifier.Type.Read, self)
+            note.activated.connect(lambda _fd, d=dev: self.read(d))
+            self.sources.append(dev)
+            self.notifiers.append(note)
+            opened += 1
+        if not opened:
+            self.status.setText(
+                f"<span style='color:{BAD}'>Could not open “{self.device}” — is it "
+                "plugged in, and are you in the input group?</span>")
+        else:
+            self.status.setText(f"Listening on {opened} interface(s)"
+                                + (" — mouse buttons still click while learning"
+                                   if pointer else ""))
+
+    def read(self, dev):
+        import evdev
+        try:
+            events = list(dev.read())
+        except OSError:
+            return
+        for ev in events:
+            if ev.type != evdev.ecodes.EV_KEY or ev.value != 1:
+                continue
+            if ev.code not in self.codes:
+                self.codes.append(ev.code)
+                self.reflow()
+            self.canvas.flash(ev.code)
+
+    def reflow(self):
+        self.canvas.set_layout(grid_layout(self.device, self.codes, self.columns.value()))
+        self.count.setText(f"{len(self.codes)} key{'s' if len(self.codes) != 1 else ''}")
+        self.done_button.setEnabled(bool(self.codes))
+
+    def undo(self):
+        if self.codes:
+            self.codes.pop()
+            self.reflow()
+
+    def learned_layout(self):
+        return grid_layout(self.device, self.codes, self.columns.value())
+
+    def done(self, result):
+        for dev in self.sources:
+            try:
+                dev.ungrab()
+            except OSError:
                 pass
-            self._wire_row(r)
+            dev.close()
+        self.sources.clear()
+        self.notifiers.clear()
+        self.pause.__exit__()
+        super().done(result)
 
-    def on_item_changed(self, _item):
-        self.mark_dirty()
 
-    def mark_dirty(self):
-        self.dirty = True
+class MappingPanel(QFrame):
+    """The right-hand panel: what the selected key does."""
+
+    edited = pyqtSignal(int, str)     # code, new output ('' = not mapped)
+
+    def __init__(self, parent=None):
+        super().__init__(parent, objectName="Panel")
+        self.setFixedWidth(340)
+        self.code = None
+        self.loading = False
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(20, 20, 20, 20)
+        self.stack = QStackedWidget()
+        outer.addWidget(self.stack, 1)
+
+        empty = QWidget()
+        e = QVBoxLayout(empty)
+        e.addStretch(1)
+        msg = QLabel("Select a key\non the layout", objectName="Muted")
+        msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        e.addWidget(msg)
+        e.addStretch(2)
+        self.stack.addWidget(empty)
+
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(10)
+        self.title = QLabel(objectName="H1")
+        v.addWidget(self.title)
+        self.subtitle = QLabel(objectName="Muted")
+        v.addWidget(self.subtitle)
+        v.addSpacing(6)
+        v.addWidget(QLabel("<b>Output</b>"))
+        self.output = QPlainTextEdit()
+        self.output.setPlaceholderText(
+            "A key like KEY_F, a combo like KEY_LEFTCTRL+KEY_C, or a macro like "
+            "hold(key(KEY_F).wait(50))")
+        self.output.setFixedHeight(130)
+        self.output.textChanged.connect(self.text_changed)
+        v.addWidget(self.output)
+        self.state = QLabel()
+        self.state.setWordWrap(True)
+        v.addWidget(self.state)
+
+        row = QHBoxLayout()
+        self.record_key = QPushButton("Record key")
+        self.record_key.setToolTip("Press one key or chord on any device and use it "
+                                   "as the output")
+        self.record_key.clicked.connect(lambda: self.record(single=True))
+        row.addWidget(self.record_key)
+        self.record_macro = QPushButton("Record macro")
+        self.record_macro.setToolTip("Record keys, chords, clicks and the pauses "
+                                     "between them")
+        self.record_macro.clicked.connect(lambda: self.record(single=False))
+        row.addWidget(self.record_macro)
+        v.addLayout(row)
+
+        v.addSpacing(8)
+        v.addWidget(QLabel("<b>Repeat</b>"))
+        loop = QHBoxLayout()
+        self.loop = QComboBox()
+        self.loop.addItems(["Once", "While held", "Toggle on/off", "Turbo"])
+        self.loop.setToolTip(
+            "While held: repeats while you keep the key down.\n"
+            "Toggle: starts on one press, stops on the next.\n"
+            "Turbo: once, then repeats while held after a short delay.")
+        self.loop.currentIndexChanged.connect(self.rebuild)
+        loop.addWidget(self.loop, 1)
+        loop.addWidget(QLabel("every"))
+        self.delay = QSpinBox(minimum=0, maximum=60000, value=50, suffix=" ms")
+        self.delay.valueChanged.connect(self.rebuild)
+        loop.addWidget(self.delay)
+        self.loop.currentIndexChanged.connect(lambda i: self.delay.setEnabled(i != 0))
+        v.addLayout(loop)
+
+        v.addStretch(1)
+        clear = QPushButton("Clear this key", objectName="Ghost")
+        clear.clicked.connect(lambda: self.output.setPlainText(""))
+        v.addWidget(clear, 0, Qt.AlignmentFlag.AlignLeft)
+        self.stack.addWidget(page)
+
+    MODES = [None, "hold", "toggle", "turbo"]
+
+    def show_key(self, code, label, output):
+        self.code = code
+        self.loading = True
+        self.stack.setCurrentIndex(1)
+        self.title.setText(label)
+        self.subtitle.setText(ENGINE.code_name(code))
+        self.output.setPlainText(output or "")
+        mode = loop_mode_of(output or "")
+        self.loop.setCurrentIndex(self.MODES.index(mode))
+        self.delay.setEnabled(mode is not None)
+        if mode:
+            _base, wait = split_trailing_wait(unwrap_loop(output))
+            if wait:
+                self.delay.setValue(int(wait))
+        self.loading = False
         self.validate()
 
-    def rows(self):
-        """Visible rows, as (process, device, preset) for the selected device."""
-        out = []
-        for r in range(self.table.rowCount()):
-            item = self.table.item(r, 0)
-            proc = item.text().strip() if item else ""
-            preset = self.table.cellWidget(r, 1).currentText().strip()
-            out.append((proc, self.current_device, preset))
-        return out
+    def show_nothing(self):
+        self.code = None
+        self.stack.setCurrentIndex(0)
+
+    def text(self):
+        return self.output.toPlainText().strip()
 
     def validate(self):
-        problems = []
-        seen = {}
-        self.table.blockSignals(True)
-        for r, (proc, device, preset) in enumerate(self.rows()):
-            bad = False
-            if not proc or not device or not preset:
-                problems.append(f"row {r + 1}: incomplete — the script skips it")
-                bad = True
-            elif not preset_exists(device, preset):
-                problems.append(f"row {r + 1}: preset “{preset}” not found for “{device}”")
-                bad = True
-            key = (proc.lower(), device)
-            if proc and key in seen:
-                problems.append(
-                    f"row {r + 1}: duplicate of row {seen[key] + 1} — the earlier one wins")
-            elif proc:
-                seen[key] = r
-            item = self.table.item(r, 0)
-            if item:
-                item.setForeground(QBrush(QColor("#d13438")) if bad
-                                   else QBrush(self.palette().text().color()))
-                font = QFont(item.font())
-                font.setBold(proc == DEFAULT_KEY)
-                item.setFont(font)
-        self.table.blockSignals(False)
-
-        if problems:
-            shown = problems[:6]
-            more = "" if len(problems) <= 6 else f"  (+{len(problems) - 6} more)"
-            self.warn_label.setText(
-                "<span style='color:#d13438'>⚠ " + "<br>".join(shown) + more + "</span>")
-        else:
-            self.warn_label.setText("<span style='color:#2e7d32'>✓ All mappings valid</span>")
-
-    # ---------------- row actions ----------------
-
-    def current_row(self):
-        r = self.table.currentRow()
-        return r if r >= 0 else self.table.rowCount() - 1
-
-    def selected_rows(self):
-        """Every selected row, descending, so callers can delete safely."""
-        rows = {idx.row() for idx in self.table.selectedIndexes()}
-        if not rows and self.table.currentRow() >= 0:
-            rows = {self.table.currentRow()}
-        return sorted(rows, reverse=True)
-
-    def add_row(self, proc=""):
-        device = self.target_device() or (self.devices[0] if self.devices else "")
-        # Keep DEFAULT at the bottom where it reads as the fallback.
-        r = min(self.current_row() + 1, self.default_row_index()) \
-            if self.table.rowCount() else 0
-        preset = preset_for_process(device, proc)
-        self.insert_row(r, proc or "", device, preset)
-        self.table.setCurrentCell(r, 0)
-        self.mark_dirty()
-
-        # Named a preset that doesn't exist yet? Create it, the same as importing
-        # from Steam does — otherwise the row is added already broken and the
-        # preset has to be made by hand.
-        if proc and preset and not preset_exists(device, preset):
-            base = choose_base_preset(self, device, f"“{preset}”")
-            if base is None:
-                self.status.showMessage(
-                    f"Added “{proc}” — preset “{preset}” still needs creating",
-                    15000)
-                return
-            ok, message = create_preset_from(device, preset, base)
-            self.refresh_preset_lists()
-            self.table.setCurrentCell(r, 0)
-            self.status.showMessage(
-                f"Added “{proc}” — {message}" if ok else
-                f"Added “{proc}” — preset “{preset}” still needs creating ({message})",
-                15000)
-
-    def add_from_process(self):
-        dialog = ProcessPicker(self)
-        if dialog.exec() and dialog.choice:
-            self.add_row(dialog.choice)
-
-    # ---------- device scoping ----------
-
-    def sync_visible_rows(self):
-        """Fold the table back into the full mapping list.
-
-        Only the selected device's mappings are on screen; the rest are held in
-        self.all_rows and must survive editing and saving untouched.
-        """
-        if not self.current_device:
+        text = self.text()
+        if not text:
+            self.state.setText(f"<span style='color:{MUTED}'>Not mapped — the key "
+                               "works as normal.</span>")
             return
-        others = [r for r in self.all_rows if r[1] != self.current_device]
-        self.all_rows = others + [r for r in self.rows() if r[0] and r[2]]
-
-    def device_selected(self, device):
-        """Switch the table to another device, keeping everything else intact."""
-        if self.loading_device or not device:
-            return
-        self.sync_visible_rows()
-        self.current_device = device
-        self.show_device_rows()
-        save_gui_state({"last_device": device})
-        self.offer_default_preset(device)
-
-    def has_default_mapping(self, device):
-        """Is there a DEFAULT fallback line for this device in the config?"""
-        return any(proc == DEFAULT_KEY and dev == device
-                   for proc, dev, _preset in self.all_rows) or any(
-            proc == DEFAULT_KEY for proc, dev, _preset in self.rows()
-            if dev == device)
-
-    def ensure_default_mapping(self, device, preset=DEFAULT_PRESET):
-        """Add the DEFAULT fallback line so the preset is actually applied.
-
-        Creating a preset file only puts it on disk; without a mapping pointing
-        at it the switcher never uses it and it never appears in the list.
-        """
-        if self.has_default_mapping(device):
-            return False
-        if device == self.current_device:
-            self.insert_row(self.table.rowCount(), DEFAULT_KEY, device, preset)
-            self.rewire_all()
-        else:
-            self.all_rows.append((DEFAULT_KEY, device, preset))
-        self.mark_dirty()
-        return True
-
-    def offer_default_preset(self, device):
-        """Make sure a device has both a Default preset and a DEFAULT mapping.
-
-        Asked once per device per session, so declining doesn't nag on every
-        switch back and forth.
-        """
-        if not device or device in self.declined_defaults:
-            return
-        missing_preset = not preset_exists(device, DEFAULT_PRESET)
-        missing_mapping = not self.has_default_mapping(device)
-        if not (missing_preset or missing_mapping):
-            return
-
-        if missing_preset and missing_mapping:
-            detail = (f"“{device}” has no {DEFAULT_PRESET} preset, and nothing "
-                      "tells the switcher to use one.")
-        elif missing_preset:
-            detail = f"“{device}” has no {DEFAULT_PRESET} preset."
-        else:
-            detail = (f"“{device}” has a {DEFAULT_PRESET} preset, but no mapping "
-                      "points at it, so the switcher never applies it.")
-
-        answer = QMessageBox.question(
-            self, "No default for this device",
-            f"{detail}\n\nThe DEFAULT mapping is what gets applied when no game "
-            "is running.\n\nSet it up now?")
-        if answer != QMessageBox.StandardButton.Yes:
-            self.declined_defaults.add(device)
-            return
-
-        done = []
-        if missing_preset:
-            path = PRESET_DIR / device / f"{DEFAULT_PRESET}.json"
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text("[]")
-                done.append(f"created an empty {DEFAULT_PRESET} preset")
-            except OSError as exc:
-                QMessageBox.critical(self, "Could not create preset", str(exc))
-                return
-            self.refresh_preset_lists()
-        if self.ensure_default_mapping(device):
-            done.append("added the DEFAULT mapping (remember to Save config)")
-        self.status.showMessage(f"“{device}”: " + ", ".join(done), 20000)
-
-    def show_device_rows(self):
-        """Populate the table with just the selected device's mappings."""
-        self.loading_device = True
-        self.table.blockSignals(True)
-        self.table.setRowCount(0)
-        self.table.blockSignals(False)
-        for proc, device, preset in self.all_rows:
-            if device == self.current_device:
-                self.insert_row(self.table.rowCount(), proc, device, preset)
-        self.loading_device = False
-
-        hidden = sum(1 for r in self.all_rows if r[1] != self.current_device)
-        others = len({r[1] for r in self.all_rows if r[1] != self.current_device})
-        self.device_count_label.setText(
-            f"<i>{self.table.rowCount()} mapping(s)</i>" + (
-                f" &nbsp;·&nbsp; <i>{hidden} more on {others} other device(s)</i>"
-                if hidden else ""))
-
-        if self.table.rowCount() == 0:
-            presets = presets_for(self.current_device)
-            self.empty_label.setText(
-                f"<b>No mappings for “{self.current_device}” yet.</b><br>"
-                + (f"Its presets: <b>{', '.join(presets)}</b> — use "
-                   "<b>Add mapping</b> to point a game at one, or "
-                   "<b>Presets ▸</b> to edit them."
-                   if presets else
-                   "It has no presets either — use <b>Presets ▸ Create new device "
-                   "default…</b> to make one.")
-                + "<br><i>This list shows mappings (game → preset), not the presets "
-                  "themselves.</i>")
-            self.empty_label.setVisible(True)
-        else:
-            self.empty_label.setVisible(False)
-        self.validate()
-
-    def refresh_device_selector(self):
-        """Devices from the config and from the system, selection preserved."""
-        devices = sorted(set(all_device_names())
-                         | {r[1] for r in self.all_rows if r[1]})
-        self.loading_device = True
-        self.device_selector.blockSignals(True)
-        self.device_selector.clear()
-        self.device_selector.addItems(devices)
-        wanted = self.current_device if self.current_device in devices else None
-        if wanted is None:
-            counts = {}
-            for _proc, device, _preset in self.all_rows:
-                counts[device] = counts.get(device, 0) + 1
-            remembered = load_gui_state().get("last_device")
-            # Only reopen on the remembered device if it has mappings here —
-            # otherwise the window looks empty and the config looks lost, when
-            # really it's just showing a device this config says nothing about.
-            if remembered in devices and (counts.get(remembered) or not counts):
-                wanted = remembered
-            elif counts:
-                wanted = max(counts, key=counts.get)
-            else:
-                wanted = devices[0] if devices else ""
-        self.device_selector.setCurrentText(wanted)
-        self.device_selector.blockSignals(False)
-        self.loading_device = False
-        self.current_device = wanted
-
-    def refresh_preset_lists(self):
-        """Rebuild the preset dropdowns after presets are created on disk."""
-        self.devices = known_devices()
-        for r, (_proc, device, preset) in enumerate(self.rows()):
-            self.table.setCellWidget(r, 1, self._preset_combo(device, preset))
-        self.rewire_all()
-        self.validate()
-
-    def create_presets_for_selection(self):
-        """Copy a chosen preset to the name of every selected row that lacks one."""
-        rows = self.selected_rows()
-        if not rows:
-            return
-        todo = []
-        for r in rows:
-            _proc, device, preset = self.rows()[r]
-            if device and preset and not preset_exists(device, preset):
-                todo.append((device, preset))
-        if not todo:
-            QMessageBox.information(
-                self, "Nothing to create",
-                "Every selected row already points at an existing preset.")
-            return
-
-        # One question for the lot: they are all being created together, and
-        # asking per row would be a dialog each.
-        base = choose_base_preset(self, todo[0][0], f"{len(todo)} new preset(s)")
-        if base is None:
-            return
-        names = "\n".join(f"  • {p}  ({d})" for d, p in todo)
-        answer = QMessageBox.question(
-            self, "Create presets",
-            f"Copy “{base}” to {len(todo)} new preset(s)?\n\n{names}")
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-
-        created, failed = [], []
-        for device, preset in todo:
-            ok, message = create_preset_from(device, preset, base)
-            (created if ok else failed).append(message)
-        self.refresh_preset_lists()
-
-        message = f"Created {len(created)} preset(s)"
-        if failed:
-            message += f" — {len(failed)} failed: " + "; ".join(failed[:3])
-        if created and self.ask_reload():
-            message += " — " + self.run_reload()
-        self.status.showMessage(message, 20000)
-
-    def ask_reload(self):
-        answer = QMessageBox.question(
-            self, "Reload Input Remapper",
-            "Input Remapper only sees presets that existed when it started.\n\n"
-            "Save config.txt and restart it plus the auto-switch service now?")
-        return answer == QMessageBox.StandardButton.Yes
-
-    @guard
-    def unstick_keys(self):
-        """Re-enumerate a device to release a key the compositor thinks is held."""
-        devices = list(self.devices)
-        if not devices:
-            QMessageBox.information(self, "No devices",
-                                    "No Input Remapper devices were found.")
-            return
-
-        every = "All devices"
-        choices = devices + ([every] if len(devices) > 1 else [])
-        current = self.target_device()
-        index = choices.index(current) if current in choices else 0
-        choice, ok = QInputDialog.getItem(
-            self, "Unstick keys",
-            "A key held while Input Remapper restarts never sends its release, so "
-            "the compositor keeps it down for the whole session — in every "
-            "application, with and without Shift.\n\n"
-            "Key state belongs to the device that sent it, so the fix is to make "
-            "that device disconnect and come back. It will be unavailable for a "
-            "second or two.\n\nWhich device has the stuck key?",
-            choices, index, False)
-        if not ok:
-            return
-
-        targets = devices if choice == every else [choice]
-        switcher_was_up = (
-            systemctl("is-active", SERVICE, check_output=True) == "active")
-        if switcher_was_up:
-            systemctl("stop", SERVICE)
-        stop_injections()      # drop the grabs before the device goes away
-
-        parts, done, failed = [], [], []
-        # Whatever happens between here and the end, the switcher has to come
-        # back: leaving it stopped means nothing is remapped at all, and that
-        # looks exactly like the presets having broken.
         try:
-            for name in targets:
-                good, message = reset_input_device(name)
-                (done if good else failed).append(message)
-            # Give the devices time to come back before anything grabs them.
-            time.sleep(2.5)
-
-            # Nothing is repointed here any more. Which node a device sends key
-            # presses from varies between boots, so a reading taken now is only
-            # true for this one; writing it into the presets is what used to
-            # leave every mapping stranded after the next reboot. Presets carry
-            # a copy per node instead — see mirror_preset_data.
-            if done:
-                parts.append("; ".join(done))
-            if failed:
-                parts.append("failed: " + "; ".join(failed))
-        finally:
-            if switcher_was_up:
-                code, out = systemctl("start", SERVICE)
-                # Confirm rather than assume: the start races with the devices
-                # coming back, and leaving the switcher down means no remapping
-                # at all until the user notices.
-                for _ in range(16):
-                    if systemctl("is-active", SERVICE,
-                                 check_output=True) == "active":
-                        break
-                    time.sleep(0.5)
-                else:
-                    code = code or 1
-                parts.append("auto-switch restarted" if code == 0
-                             else f"auto-switch start failed: {out}")
-                self.status.showMessage(" — ".join(parts), 20000)
-        self.status.showMessage(" — ".join(parts), 20000)
-        if failed and not done:
-            QMessageBox.warning(self, "Could not reset the device",
-                                "\n".join(failed))
-
-    def open_preset_editor(self, device, preset):
-        """Open the preset editor, reached from the ✎ button on a row."""
-        if not device:
-            QMessageBox.information(self, "No device",
-                                    "No Input Remapper devices were found.")
+            ENGINE.compile_output(text)
+        except ENGINE.MacroError as exc:
+            self.state.setText(f"<span style='color:{BAD}'>⚠ {exc}</span>")
             return
-        if not preset or not preset_exists(device, preset):
-            answer = QMessageBox.question(
-                self, "Preset doesn't exist yet",
-                f"“{preset or '(none)'}” doesn't exist for “{device}”.\n\n"
-                "Create it from an existing preset and edit it?")
-            if answer != QMessageBox.StandardButton.Yes:
-                return
-            base = choose_base_preset(self, device, f"“{preset}”")
-            if base is None:
-                return
-            ok, message = create_preset_from(device, preset, base)
-            if not ok:
-                QMessageBox.warning(self, "Could not create preset", message)
-                return
-            self.refresh_preset_lists()
-
-        editor = PresetEditor(device, preset, self)
-        editor.exec()
-        self.refresh_preset_lists()
-
-    def build_presets_menu(self, menu):
-        """Preset actions, plus every device's presets — rebuilt on each open."""
-        menu.clear()
-        menu.addAction("Create preset for selected rows…",
-                       self.create_presets_for_selection)
-        menu.addAction("Create new device default…", self.create_device_default)
-        menu.addSeparator()
-
-        devices = all_device_names()
-        if not devices:
-            menu.addAction("No devices found").setEnabled(False)
+        if self.code == ENGINE.symbol_code("BTN_LEFT") and \
+                "btn_left" not in text.lower():
+            self.state.setText(
+                f"<span style='color:{WARN}'>⚠ This takes over <b>left click</b>. "
+                "Unless something else in the preset outputs BTN_LEFT, you won't be "
+                "able to click while it's applied.</span>")
             return
-        header = menu.addAction("Edit a preset:")
-        header.setEnabled(False)
-        for device in devices:
-            submenu = menu.addMenu(device)
-            presets = presets_for(device)
-            if not presets:
-                action = submenu.addAction("no presets yet")
-                action.setEnabled(False)
-                submenu.addSeparator()
-                submenu.addAction(
-                    f"Create empty {DEFAULT_PRESET}…",
-                    lambda d=device: self.create_default_for(d))
-                continue
-            for preset in presets:
-                submenu.addAction(
-                    preset, lambda d=device, p=preset: self.open_preset_editor(d, p))
+        self.state.setText(f"<span style='color:{GOOD}'>✓ Ready</span>")
 
-    def create_default_for(self, device):
-        """Create an empty Default for one device, wire it up, then open it."""
-        path = PRESET_DIR / device / f"{DEFAULT_PRESET}.json"
-        if not path.exists():
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text("[]")
-            except OSError as exc:
-                QMessageBox.critical(self, "Could not create preset", str(exc))
-                return
-            self.refresh_preset_lists()
-        # A preset nothing points at is never applied, so add the fallback too.
-        self.ensure_default_mapping(device)
-        self.open_preset_editor(device, DEFAULT_PRESET)
-
-    def target_device(self):
-        """New mappings belong to whichever device is selected at the top."""
-        return self.current_device or self.preferred_device()
-
-    def create_device_default(self):
-        """Give a device its own empty Default preset so it can be mapped."""
-        devices = all_device_names()
-        if not devices:
-            QMessageBox.information(self, "No devices",
-                                    "No input devices were found.")
+    def text_changed(self):
+        if self.loading or self.code is None:
             return
+        self.validate()
+        self.edited.emit(self.code, self.text())
 
-        labels, lookup = [], {}
-        selected = 0
-        for index, device in enumerate(devices):
-            has = preset_exists(device, DEFAULT_PRESET)
-            label = f"{device}" + ("   (already has a Default)" if has else "")
-            labels.append(label)
-            lookup[label] = device
-            if device == self.current_device:
-                selected = index      # start on whatever the window is showing
+    def base_of(self, text):
+        if is_looped(text):
+            turbo = split_turbo(text)
+            return split_trailing_wait(turbo[0] if turbo else unwrap_loop(text))[0]
+        return text
 
-        label, ok = QInputDialog.getItem(
-            self, "Create device default",
-            "Create an empty Default preset for:", labels, selected, False)
-        if not ok:
+    def rebuild(self):
+        if self.loading or self.code is None or not self.text():
             return
-        device = lookup[label]
+        text = self.text()
+        mode = self.MODES[self.loop.currentIndex()]
+        new = build_output(self.base_of(text), mode, self.delay.value() or None,
+                           500 if mode == "turbo" else None, None)
+        if new != text:
+            self.output.setPlainText(new)
 
-        path = PRESET_DIR / device / f"{DEFAULT_PRESET}.json"
-        if path.exists():
-            answer = QMessageBox.question(
-                self, "Already exists",
-                f"“{device}” already has a {DEFAULT_PRESET} preset.\n\n"
-                "Open it in the editor instead?")
-            if answer == QMessageBox.StandardButton.Yes:
-                self.open_preset_editor(device, DEFAULT_PRESET)
+    def record(self, single):
+        base = self.base_of(self.text())
+        with PauseEngine():
+            recorder = MacroRecorder(input_nodes(), parent=self, single=single,
+                                     initial="" if single else base)
+            accepted = recorder.exec()
+        if not accepted or not recorder.result_text():
             return
+        mode = self.MODES[self.loop.currentIndex()]
+        self.output.setPlainText(build_output(
+            recorder.result_text(), mode, self.delay.value() or None,
+            500 if mode == "turbo" else None, None))
 
+
+class DeviceDelegate(QStyledItemDelegate):
+    """Two-line sidebar entries: name, then a coloured status line."""
+
+    def sizeHint(self, option, index):
+        return QSize(option.rect.width(), 54)
+
+    def paint(self, p, option, index):
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(option.rect).adjusted(8, 2, -8, -2)
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        if selected or hovered:
+            fill = QColor(ACCENT) if selected else QColor(RAISED)
+            if selected:
+                fill.setAlpha(46)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(fill)
+            p.drawRoundedRect(rect, 8, 8)
+        if selected:
+            p.setBrush(QColor(ACCENT))
+            p.drawRoundedRect(QRectF(rect.left(), rect.top() + 12, 3,
+                                     rect.height() - 24), 1.5, 1.5)
+        name, sub, color = index.data(Qt.ItemDataRole.UserRole + 1)
+        text_rect = rect.adjusted(14, 7, -8, -7)
+        f = QFont(option.font); f.setPointSizeF(10.5); f.setWeight(QFont.Weight.DemiBold)
+        p.setFont(f)
+        p.setPen(QColor(TEXT))
+        p.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
+                   p.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight,
+                                              int(text_rect.width())))
+        f2 = QFont(option.font); f2.setPointSizeF(8.5)
+        p.setFont(f2)
+        p.setPen(QColor(color))
+        p.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom, "●")
+        p.setPen(QColor(MUTED))
+        p.drawText(text_rect.adjusted(14, 0, 0, 0),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom,
+                   p.fontMetrics().elidedText(sub, Qt.TextElideMode.ElideRight,
+                                              int(text_rect.width() - 14)))
+        p.restore()
+
+
+# ---------------- main window: pages ----------------
+
+class DevicePage(QWidget):
+    """The middle for a device: header, preset bar, and the key layout."""
+
+    def __init__(self):
+        super().__init__(objectName="Page")
+        v = QVBoxLayout(self)
+        v.setContentsMargins(26, 22, 26, 18)
+        v.setSpacing(12)
+
+        head = QHBoxLayout()
+        titles = QVBoxLayout()
+        self.title = QLabel(objectName="H1")
+        titles.addWidget(self.title)
+        self.status = QLabel(objectName="Muted")
+        titles.addWidget(self.status)
+        head.addLayout(titles, 1)
+        self.learn = QPushButton("Learn layout…")
+        self.learn.setToolTip("Press every key on the device to build its layout")
+        head.addWidget(self.learn)
+        self.arrange = QPushButton("Arrange", checkable=True)
+        self.arrange.setToolTip("Drag keys into place; right-click a key to rename, "
+                                "resize or remove it")
+        head.addWidget(self.arrange)
+        v.addLayout(head)
+
+        bar = QHBoxLayout()
+        bar.addWidget(QLabel("Preset"))
+        self.preset = QComboBox()
+        self.preset.setMinimumWidth(220)
+        bar.addWidget(self.preset)
+        self.preset_menu = QPushButton("⋯", objectName="Ghost")
+        self.preset_menu.setToolTip("Preset actions")
+        bar.addWidget(self.preset_menu)
+        bar.addSpacing(10)
+        self.used_by = QHBoxLayout()
+        self.used_by.setSpacing(6)
+        bar.addLayout(self.used_by)
+        bar.addStretch(1)
+        self.save = QPushButton("Save", objectName="Primary")
+        self.save.setEnabled(False)
+        bar.addWidget(self.save)
+        v.addLayout(bar)
+
+        self.banner = QFrame(objectName="Banner")
+        b = QHBoxLayout(self.banner)
+        b.setContentsMargins(12, 6, 8, 6)
+        self.banner_text = QLabel()
+        self.banner_text.setWordWrap(True)
+        b.addWidget(self.banner_text, 1)
+        self.banner_button = QPushButton()
+        b.addWidget(self.banner_button)
+        self.banner.hide()
+        v.addWidget(self.banner)
+
+        card = QFrame(objectName="Card")
+        c = QVBoxLayout(card)
+        c.setContentsMargins(6, 6, 6, 6)
+        self.canvas = KeyCanvas()
+        scroll = QScrollArea(widgetResizable=True)
+        scroll.setWidget(self.canvas)
+        c.addWidget(scroll)
+        v.addWidget(card, 1)
+
+        self.extra_title = QLabel("MAPPED BUT NOT IN THE LAYOUT", objectName="Section")
+        self.extra_title.setContentsMargins(0, 0, 0, 0)
+        v.addWidget(self.extra_title)
+        self.extra = QHBoxLayout()
+        self.extra.setSpacing(6)
+        v.addLayout(self.extra)
+
+    def set_banner(self, text, button=None, slot=None):
+        if not text:
+            self.banner.hide()
+            return
+        self.banner_text.setText(text)
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("[]")     # a valid preset with no mappings yet
-        except OSError as exc:
-            QMessageBox.critical(self, "Could not create preset", str(exc))
+            self.banner_button.clicked.disconnect()
+        except TypeError:
+            pass
+        self.banner_button.setVisible(bool(button))
+        if button:
+            self.banner_button.setText(button)
+            self.banner_button.clicked.connect(slot)
+        self.banner.show()
+
+
+class RulesPage(QWidget):
+    """Game rules: which running program switches which device to which preset.
+
+    Edited in memory and written to config.txt on Save, in the same format the
+    switcher reads, grouped by device with DEFAULT last.
+    """
+
+    changed = pyqtSignal()
+
+    def __init__(self, window):
+        super().__init__(objectName="Page")
+        self.win = window
+        self.rules = []          # [[process, device, preset]]
+        self.dirty = False
+        v = QVBoxLayout(self)
+        v.setContentsMargins(26, 22, 26, 18)
+        v.setSpacing(10)
+
+        head = QHBoxLayout()
+        titles = QVBoxLayout()
+        titles.addWidget(QLabel("Game rules", objectName="H1"))
+        sub = QLabel("While a program runs, its device switches to the chosen preset. "
+                     "Checked top to bottom — the first running one wins; “Nothing "
+                     "else running” is the fallback.", objectName="Muted")
+        sub.setWordWrap(True)
+        titles.addWidget(sub)
+        head.addLayout(titles, 1)
+        self.add_device = QPushButton("Add a device…")
+        self.add_device.clicked.connect(self.add_device_rules)
+        head.addWidget(self.add_device, 0, Qt.AlignmentFlag.AlignTop)
+        self.revert = QPushButton("Revert")
+        self.revert.setToolTip("Reload config.txt from disk, dropping unsaved changes")
+        self.revert.clicked.connect(self.reload)
+        head.addWidget(self.revert, 0, Qt.AlignmentFlag.AlignTop)
+        self.save_button = QPushButton("Save", objectName="Primary")
+        self.save_button.setEnabled(False)
+        self.save_button.clicked.connect(self.save)
+        head.addWidget(self.save_button, 0, Qt.AlignmentFlag.AlignTop)
+        v.addLayout(head)
+
+        self.problems = QLabel()
+        self.problems.setWordWrap(True)
+        v.addWidget(self.problems)
+
+        scroll = QScrollArea(widgetResizable=True)
+        self.body = QWidget()
+        self.body_layout = QVBoxLayout(self.body)
+        self.body_layout.setContentsMargins(0, 0, 8, 0)
+        self.body_layout.setSpacing(14)
+        scroll.setWidget(self.body)
+        self.scroll = scroll
+        v.addWidget(scroll, 1)
+        self.sections = {}
+
+    # data -----------------------------------------------------------------
+    def reload(self):
+        if self.dirty and QMessageBox.question(
+                self, "Revert", "Drop your unsaved rule changes?") \
+                != QMessageBox.StandardButton.Yes:
             return
-
-        self.refresh_preset_lists()
-        self.refresh_device_selector()
-        added = self.ensure_default_mapping(device)
-        self.status.showMessage(
-            f"Created an empty {DEFAULT_PRESET} preset for “{device}”"
-            + (" and added its DEFAULT mapping (remember to Save config)"
-               if added else ""), 20000)
-        if QMessageBox.question(
-                self, "Preset created",
-                f"Empty {DEFAULT_PRESET} preset created for “{device}”.\n\n"
-                "Open the editor to record some keys for it?") \
-                == QMessageBox.StandardButton.Yes:
-            self.open_preset_editor(device, DEFAULT_PRESET)
-
-    def preferred_device(self):
-        """The device most of the existing mappings use, else the first known one."""
-        counts = {}
-        for _proc, device, _preset in self.rows():
-            if device:
-                counts[device] = counts.get(device, 0) + 1
-        if counts:
-            return max(counts, key=counts.get)
-        return self.devices[0] if self.devices else ""
-
-    def add_from_steam(self):
-        device = self.target_device()
-        dialog = SteamPicker([p for p, _d, _s in self.rows()], self,
-                             presets_for(device), device)
-        if not dialog.exec() or not dialog.chosen:
-            return
-
-        by_norm = {normalize(p): p for p in presets_for(device)}
-        added, created, failed, missing = 0, [], [], []
-
-        # Ask once for the whole import, and only when something actually needs
-        # creating — a game that already has a preset raises no question.
-        wanted = [by_norm.get(normalize(game), safe_preset_name(game))
-                  for game, _process in dialog.chosen]
-        needed = [p for p in wanted if not preset_exists(device, p)]
-        base = DEFAULT_PRESET
-        if needed and dialog.create_presets.isChecked():
-            base = choose_base_preset(
-                self, device,
-                f"{len(needed)} new preset(s)" if len(needed) > 1
-                else f"“{needed[0]}”")
-            if base is None:
-                return
-
-        for game, process in dialog.chosen:
-            # Reuse an existing preset whose name matches the game; otherwise use
-            # the game's own name, copying the chosen base when asked to.
-            preset = by_norm.get(normalize(game), safe_preset_name(game))
-            if not preset_exists(device, preset):
-                if dialog.create_presets.isChecked():
-                    ok, message = create_preset_from(device, preset, base)
-                    (created if ok else failed).append(message)
-                else:
-                    missing.append(preset)
-            self.insert_row(self.default_row_index(), process, device, preset)
-            added += 1
-
-        self.rewire_all()
-        self.refresh_preset_lists()
-        self.mark_dirty()
-
-        parts = [f"Added {added} mapping(s) on “{device}”"]
-        if created:
-            parts.append(f"{len(created)} preset(s) copied from “{base}”")
-        if failed:
-            parts.append(f"{len(failed)} preset(s) failed: " + "; ".join(failed[:3]))
-        if missing:
-            parts.append("still need presets: " + ", ".join(missing[:5])
-                         + ("…" if len(missing) > 5 else ""))
-        if dialog.reload_after.isChecked():
-            parts.append(self.run_reload())
-        self.status.showMessage(" — ".join(parts), 20000)
-
-    def default_row_index(self):
-        """Insert above any DEFAULT fallback row so it stays the last resort."""
-        for r, (proc, _device, _preset) in enumerate(self.rows()):
-            if proc == DEFAULT_KEY:
-                return r
-        return self.table.rowCount()
-
-    def duplicate_row(self):
-        rows = self.selected_rows()
-        if not rows:
-            return
-        data = self.rows()
-        for r in rows:  # descending, so later inserts don't shift earlier ones
-            self.insert_row(r + 1, *data[r])
-        self.rewire_all()
-        self.table.setCurrentCell(rows[0] + 1, 0)
-        self.mark_dirty()
-
-    def orphaned_presets(self, rows):
-        """Presets referenced only by the rows about to go.
-
-        A preset still used by a row that survives is left alone, and Default is
-        never a candidate — it's the fallback everything else is copied from.
-        """
-        going = set(rows)
-        all_rows = self.rows()
-        kept = {(d, p) for i, (_proc, d, p) in enumerate(all_rows)
-                if i not in going and d and p}
-        doomed = {(d, p) for i, (_proc, d, p) in enumerate(all_rows)
-                  if i in going and d and p and (d, p) not in kept
-                  and p != DEFAULT_PRESET and preset_exists(d, p)}
-        return sorted(doomed)
-
-    def remove_row(self):
-        rows = self.selected_rows()
-        if not rows:
-            return
-
-        doomed = self.orphaned_presets(rows)
-        box = QMessageBox(self)
-        box.setWindowTitle("Remove mappings")
-        box.setText(f"Remove {len(rows)} selected mapping(s)?")
-        box.setStandardButtons(QMessageBox.StandardButton.Yes
-                               | QMessageBox.StandardButton.No)
-        box.setDefaultButton(QMessageBox.StandardButton.No)
-
-        checkbox = None
-        if doomed:
-            names = "\n".join(f"  • {p}   ({d})" for d, p in doomed)
-            box.setInformativeText(
-                f"These presets are used by no other mapping:\n\n{names}")
-            checkbox = QCheckBox(
-                "Also delete these presets from Input Remapper, then restart it")
-            checkbox.setToolTip(
-                f"Preset files are moved to {trash_dir()} rather than erased, so "
-                "you can put them back.")
-            box.setCheckBox(checkbox)
-
-        if box.exec() != QMessageBox.StandardButton.Yes:
-            return
-
-        for r in rows:  # descending, so indices stay valid
-            self.table.removeRow(r)
-        self.rewire_all()
-        self.mark_dirty()
-
-        if not (checkbox and checkbox.isChecked()):
-            self.validate()
-            return
-
-        deleted, failed = [], []
-        for device, preset in doomed:
-            ok, message = delete_preset(device, preset)
-            (deleted if ok else failed).append(message)
-        self.refresh_preset_lists()
-
-        parts = [f"Removed {len(rows)} mapping(s)", f"{len(deleted)} preset(s) moved "
-                 f"to {trash_dir()}"]
-        if failed:
-            parts.append(f"{len(failed)} failed: " + "; ".join(failed[:3]))
-        parts.append(self.run_reload())
-        self.status.showMessage(" — ".join(parts), 20000)
-
-    def move_row(self, delta):
-        r = self.table.currentRow()
-        target = r + delta
-        if r < 0 or not 0 <= target < self.table.rowCount():
-            return
-        proc, device, preset = self.rows()[r]
-        self.table.removeRow(r)
-        self.insert_row(target, proc, device, preset)
-        self.rewire_all()
-        self.table.setCurrentCell(target, 0)
-        self.mark_dirty()
-
-    # ---------------- config I/O ----------------
-
-    def warn_about_other_configs(self):
-        """Say so when mappings live in a config file we're not using.
-
-        Only the first candidate is read, so a second one holding real mappings
-        is invisible otherwise — and looks exactly like "my config was lost".
-        """
-        others = [(path, count) for path, count in config_candidates()
-                  if path != CONFIG_FILE and count > 0]
-        if not others:
-            return
-        listing = "\n".join(f"  • {path}  ({count} line(s))" for path, count in others)
-        QMessageBox.warning(
-            self, "Another config file was found",
-            f"This window is editing:\n  {CONFIG_FILE}\n"
-            f"({len(self.all_rows)} mapping(s))\n\n"
-            f"But these also contain mappings:\n{listing}\n\n"
-            "Only the first file in the search order is used, so the others are "
-            "ignored — including by the switcher if it resolves differently.\n\n"
-            "Point both at one file: pass --config, set $AUTOSWITCH_CONFIG, or "
-            "delete the one you don't want.")
-
-    def load_config(self):
-        self.devices = known_devices()
-        self.all_rows = []
-
+        self.rules = []
         if CONFIG_FILE.is_file():
             for line in CONFIG_FILE.read_text().splitlines():
                 line = line.split("#", 1)[0].strip()
@@ -4541,58 +4010,284 @@ class MainWindow(QMainWindow):
                 parts = [p.strip() for p in line.split("|")]
                 while len(parts) < 3:
                     parts.append("")
-                self.all_rows.append(tuple(parts[:3]))
+                self.rules.append(parts[:3])
+        self.set_dirty(False)
+        self.rebuild()
+
+    def devices(self):
+        return list(dict.fromkeys(r[1] for r in self.rules if r[1]))
+
+    def set_dirty(self, dirty):
+        self.dirty = dirty
+        self.save_button.setEnabled(dirty)
+        self.save_button.setText("Save" + (" •" if dirty else ""))
+        self.changed.emit()
+
+    def touch(self):
+        self.set_dirty(True)
+        self.check()
+
+    def ordered(self, device):
+        """A device's rules, DEFAULT moved to the end where it reads right."""
+        rows = [r for r in self.rules if r[1] == device]
+        return [r for r in rows if r[0] != DEFAULT_KEY] + \
+            [r for r in rows if r[0] == DEFAULT_KEY]
+
+    def check(self):
+        problems, seen = [], set()
+        for proc, device, preset in self.rules:
+            if not proc or not preset:
+                problems.append(f"{short_name(device)}: a rule is incomplete and is "
+                                "skipped")
+            elif not preset_exists(device, preset):
+                problems.append(f"{short_name(device)}: preset “{preset}” doesn't exist")
+            key = (proc.lower(), device)
+            if proc and key in seen:
+                problems.append(f"{short_name(device)}: “{proc}” is listed twice — the "
+                                "first one wins")
+            seen.add(key)
+        if problems:
+            more = f" (+{len(problems) - 5} more)" if len(problems) > 5 else ""
+            self.problems.setText(f"<span style='color:{BAD}'>⚠ "
+                                  + "<br>⚠ ".join(problems[:5]) + more + "</span>")
+            self.problems.show()
         else:
-            self.status.showMessage(
-                f"No config at {CONFIG_FILE} — starting empty. Saving creates it "
-                "there; use --config to work on a different file.", 20000)
+            self.problems.hide()
 
-        self.refresh_device_selector()
-        self.show_device_rows()
-        self.dirty = False
-        if self.all_rows:
-            self.status.showMessage(
-                f"Loaded {len(self.all_rows)} mapping(s) from {CONFIG_FILE}", 6000)
+    # building -------------------------------------------------------------
+    def rebuild(self):
+        clear_layout(self.body_layout)
+        self.sections = {}
+        for device in self.devices():
+            self.body_layout.addWidget(self.section(device))
+        if not self.rules:
+            empty = QLabel("No rules yet. Use “Add a device…” to start.", objectName="Muted")
+            self.body_layout.addWidget(empty)
+        self.body_layout.addStretch(1)
+        self.check()
 
-    def reload_from_disk(self):
-        """Re-run the search and reload — a file restored elsewhere is found.
+    def section(self, device):
+        card = QFrame(objectName="Card")
+        v = QVBoxLayout(card)
+        v.setContentsMargins(14, 10, 14, 12)
+        v.setSpacing(6)
+        head = QHBoxLayout()
+        name = QPushButton(short_name(device), objectName="Ghost")
+        name.setStyleSheet(f"font-size: 12pt; font-weight: 600; color: {TEXT};")
+        name.setToolTip(f"{device}\nOpen this device")
+        name.clicked.connect(lambda _c=False, d=device: self.win.show_device(d))
+        head.addWidget(name)
+        head.addStretch(1)
+        add = QPushButton("＋ Add game")
+        menu = QMenu(add)
+        menu.addAction("From Steam library…", lambda d=device: self.add_from_steam(d))
+        menu.addAction("From a running program…", lambda d=device: self.add_from_process(d))
+        menu.addAction("Type a program name", lambda d=device: self.add_rule(d, ""))
+        if not any(r[0] == DEFAULT_KEY for r in self.rules if r[1] == device):
+            menu.addSeparator()
+            menu.addAction("Add “Nothing else running” fallback",
+                           lambda d=device: self.add_default(d))
+        add.setMenu(menu)
+        head.addWidget(add)
+        v.addLayout(head)
+        for rule in self.ordered(device):
+            v.addLayout(self.rule_row(rule))
+        self.sections[device] = card
+        return card
 
-        The path is worked out once at startup, so without this a config put back
-        in a higher-priority location would keep being ignored until a restart.
-        """
-        global CONFIG_FILE
-        resolved = resolve_config_file(config_from_argv(sys.argv[1:]))
-        if resolved != CONFIG_FILE:
-            CONFIG_FILE = resolved
-            self.setWindowTitle(DISPLAY_NAME)
-            self.status.showMessage(f"Now using {CONFIG_FILE}", 15000)
-        self.load_config()
-        self.warn_about_other_configs()
+    def rule_row(self, rule):
+        proc, device, preset = rule
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        if proc == DEFAULT_KEY:
+            label = QLabel("Nothing else running", objectName="Muted")
+            label.setMinimumWidth(300)
+            row.addWidget(label, 1)
+        else:
+            edit = QLineEdit(proc)
+            edit.setPlaceholderText("program name or part of its command line")
+            edit.setProperty("bad", not proc)
+            edit.setToolTip("Matched against each running program's full command "
+                            "line, ignoring case — a distinctive part is enough")
 
-    def save_config(self):
-        """Write config.txt. Returns False if the user backed out.
+            def proc_edited(text, r=rule, e=edit):
+                r[0] = text.strip()
+                e.setProperty("bad", not r[0])
+                e.style().unpolish(e); e.style().polish(e)
+                self.touch()
+            edit.textEdited.connect(proc_edited)
+            row.addWidget(edit, 1)
+        combo = NoScrollComboBox()     # the wheel scrolls the page, not the preset
+        combo.setMinimumWidth(200)
+        presets = presets_for(device)
+        combo.addItems(presets)
+        if preset and preset not in presets:
+            combo.addItem(preset)
+        combo.setCurrentText(preset)
+        missing = bool(preset) and not preset_exists(device, preset)
+        combo.setProperty("bad", missing or not preset)
+        if missing:
+            combo.setToolTip(f"“{preset}” doesn't exist for this device yet")
 
-        Writes every device's mappings, not just the visible ones — the table
-        only ever shows the selected device.
-        """
-        self.sync_visible_rows()
-        rows = self.all_rows
-        empty = [r + 1 for r, (p, d, s) in enumerate(rows) if not (p and d and s)]
-        if empty:
-            answer = QMessageBox.question(
-                self, "Incomplete rows",
-                f"Row(s) {', '.join(map(str, empty))} are incomplete and will be dropped. "
-                "Save anyway?")
-            if answer != QMessageBox.StandardButton.Yes:
-                return False
+        def preset_picked(text, r=rule, c=combo):
+            r[2] = text
+            c.setProperty("bad", not preset_exists(r[1], text))
+            c.style().unpolish(c); c.style().polish(c)
+            self.touch()
+        combo.currentTextChanged.connect(preset_picked)
+        row.addWidget(combo)
+        edit_preset = QPushButton("✎", objectName="Ghost")
+        edit_preset.setToolTip("Open this preset")
+        edit_preset.clicked.connect(
+            lambda _c=False, r=rule: self.win.show_device(r[1], r[2]))
+        row.addWidget(edit_preset)
+        movable = proc != DEFAULT_KEY
+        for text, delta, tip in (("▲", -1, "Move up"), ("▼", 1, "Move down")):
+            button = QPushButton(text, objectName="Ghost")
+            button.setToolTip(tip)
+            button.setEnabled(movable)
+            button.clicked.connect(lambda _c=False, r=rule, d=delta: self.move(r, d))
+            row.addWidget(button)
+        remove = QPushButton("✕", objectName="Ghost")
+        remove.setToolTip("Remove this rule")
+        remove.clicked.connect(lambda _c=False, r=rule: self.remove(r))
+        row.addWidget(remove)
+        return row
 
+    # editing --------------------------------------------------------------
+    def move(self, rule, delta):
+        peers = [r for r in self.ordered(rule[1]) if r[0] != DEFAULT_KEY]
+        i = next(n for n, r in enumerate(peers) if r is rule)
+        j = i + delta
+        if not 0 <= j < len(peers):
+            return
+        other = peers[j]
+        a = next(n for n, r in enumerate(self.rules) if r is rule)
+        b = next(n for n, r in enumerate(self.rules) if r is other)
+        self.rules[a], self.rules[b] = self.rules[b], self.rules[a]
+        self.touch()
+        self.rebuild()
+
+    def insert(self, rule):
+        """Add above the device's fallback, so DEFAULT stays the last resort."""
+        self.rules.append(rule)
+        self.touch()
+
+    def add_rule(self, device, proc):
+        preset = preset_for_process(device, proc)
+        if proc and preset and not preset_exists(device, preset):
+            base = choose_base_preset(self, device, f"“{preset}”")
+            if base is not None:
+                ok, message = create_preset_from(device, preset, base)
+                self.win.notify(message)
+                self.win.presets_changed(device)
+        self.insert([proc, device, preset])
+        self.rebuild()
+
+    def add_default(self, device):
+        if not preset_exists(device, DEFAULT_PRESET):
+            write_empty_preset(PRESET_DIR / device / f"{DEFAULT_PRESET}.json", device)
+            self.win.presets_changed(device)
+        self.insert([DEFAULT_KEY, device, DEFAULT_PRESET])
+        self.rebuild()
+
+    def add_from_process(self, device):
+        dialog = ProcessPicker(self)
+        if dialog.exec() and dialog.choice:
+            self.add_rule(device, dialog.choice)
+
+    def add_from_steam(self, device):
+        dialog = SteamPicker([r[0] for r in self.rules], self, presets_for(device), device)
+        if not dialog.exec() or not dialog.chosen:
+            return
+        by_norm = {normalize(p): p for p in presets_for(device)}
+        wanted = [by_norm.get(normalize(game), safe_preset_name(game))
+                  for game, _process in dialog.chosen]
+        needed = [p for p in wanted if not preset_exists(device, p)]
+        base = DEFAULT_PRESET
+        if needed and dialog.create_presets.isChecked():
+            base = choose_base_preset(self, device, f"{len(needed)} new preset(s)"
+                                      if len(needed) > 1 else f"“{needed[0]}”")
+            if base is None:
+                return
+        created, failed, missing = [], [], []
+        for game, process in dialog.chosen:
+            preset = by_norm.get(normalize(game), safe_preset_name(game))
+            if not preset_exists(device, preset):
+                if dialog.create_presets.isChecked():
+                    ok, message = create_preset_from(device, preset, base)
+                    (created if ok else failed).append(message)
+                else:
+                    missing.append(preset)
+            self.rules.append([process, device, preset])
+        self.touch()
+        self.win.presets_changed(device)
+        self.rebuild()
+        parts = [f"Added {len(dialog.chosen)} game(s)"]
+        if created:
+            parts.append(f"{len(created)} preset(s) copied from “{base}”")
+        if failed:
+            parts.append(f"{len(failed)} failed: " + "; ".join(failed[:3]))
+        if missing:
+            parts.append("still need presets: " + ", ".join(missing[:5]))
+        if dialog.reload_after.isChecked():
+            parts.append(self.save() or "")
+        self.win.notify(" — ".join(p for p in parts if p))
+
+    def remove(self, rule):
+        device, preset = rule[1], rule[2]
+        others = [r for r in self.rules if r is not rule and r[1] == device and r[2] == preset]
+        orphan = (preset and preset != DEFAULT_PRESET and not others
+                  and preset_exists(device, preset))
+        box = QMessageBox(self)
+        box.setWindowTitle("Remove rule")
+        who = "the fallback" if rule[0] == DEFAULT_KEY else f"“{rule[0] or '(empty)'}”"
+        box.setText(f"Remove {who} from {short_name(device)}?")
+        box.setStandardButtons(QMessageBox.StandardButton.Yes
+                               | QMessageBox.StandardButton.No)
+        checkbox = None
+        if orphan:
+            checkbox = QCheckBox(f"Also delete the preset “{preset}” (nothing else uses it)")
+            checkbox.setToolTip(f"Moved to {trash_dir()}, so it can be put back")
+            box.setCheckBox(checkbox)
+        if box.exec() != QMessageBox.StandardButton.Yes:
+            return
+        self.rules = [r for r in self.rules if r is not rule]
+        if checkbox and checkbox.isChecked():
+            ok, message = delete_preset(device, preset)
+            self.win.notify(message)
+            self.win.presets_changed(device)
+        self.touch()
+        self.rebuild()
+
+    def add_device_rules(self):
+        have = set(self.devices())
+        candidates = [d for d in all_device_names() if d not in have]
+        if not candidates:
+            QMessageBox.information(self, "Add a device",
+                                    "Every device with presets already has rules.")
+            return
+        labels = [short_name(d) for d in candidates]
+        label, ok = QInputDialog.getItem(self, "Add a device",
+                                         "Add rules for:", labels, 0, False)
+        if not ok:
+            return
+        self.add_default(candidates[labels.index(label)])
+
+    def save(self):
+        """Write config.txt (keeping config.txt.bak) and restart the switcher.
+        Returns a short message, or None when nothing was written."""
+        incomplete = [r for r in self.rules if not (r[0] and r[1] and r[2])]
+        if incomplete and QMessageBox.question(
+                self, "Incomplete rules",
+                f"{len(incomplete)} incomplete rule(s) will be dropped. Save anyway?") \
+                != QMessageBox.StandardButton.Yes:
+            return None
         if CONFIG_FILE.is_file():
             shutil.copy2(CONFIG_FILE, CONFIG_FILE.with_suffix(".txt.bak"))
-
         lines = [HEADER]
-        # Grouped per device so the file stays readable with several devices.
-        for device in sorted({r[1] for r in rows if r[1]}):
-            entries = [r for r in rows if r[1] == device and r[0] and r[2]]
+        for device in sorted({r[1] for r in self.rules if r[1]}):
+            entries = [r for r in self.ordered(device) if r[0] and r[2]]
             if not entries:
                 continue
             lines.append(f"\n# {device}\n")
@@ -4600,147 +4295,881 @@ class MainWindow(QMainWindow):
                 if proc == DEFAULT_KEY:
                     lines.append("# fallback when nothing above is running:\n")
                 lines.append(f"{proc}|{device}|{preset}\n")
-
         CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
         CONFIG_FILE.write_text("".join(lines))
-        self.dirty = False
-        self.status.showMessage(
-            f"Saved to {CONFIG_FILE} (backup: config.txt.bak) — "
-            "the running service reloads within 60s", 10000)
-        return True
+        self.rules = [r for r in self.rules if r not in incomplete]
+        self.set_dirty(False)
+        self.rebuild()
+        message = f"Saved {CONFIG_FILE.name} — " + reload_switcher()
+        self.win.notify(message)
+        self.win.rules_changed()
+        return message
 
-    # ---------------- service ----------------
+    def scroll_to(self, device):
+        card = self.sections.get(device)
+        if card:
+            QTimer.singleShot(0, lambda: self.scroll.ensureWidgetVisible(card, 0, 40))
 
-    def _build_service(self):
-        box = self.service_box = QGroupBox(
-            "Service — input-remapper-autoswitch.service")
-        outer = QVBoxLayout(box)
 
+class StatusPage(QWidget):
+    """The two services, their controls, and their logs."""
+
+    def __init__(self, window):
+        super().__init__(objectName="Page")
+        self.win = window
+        self.procs = {}
+        v = QVBoxLayout(self)
+        v.setContentsMargins(26, 22, 26, 18)
+        v.setSpacing(12)
+        head = QHBoxLayout()
+        head.addWidget(QLabel("Status", objectName="H1"))
+        head.addStretch(1)
+        self.version = QLabel(f"TuxSwitch {ENGINE.VERSION}", objectName="Muted")
+        self.version.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        head.addWidget(self.version)
+        v.addLayout(head)
+
+        cards = QHBoxLayout()
+        cards.setSpacing(12)
+
+        sw = QFrame(objectName="Card")
+        s = QVBoxLayout(sw)
+        s.setContentsMargins(16, 14, 16, 14)
+        s.addWidget(QLabel("<b>Auto-switch</b>"))
+        self.sw_state = QLabel()
+        s.addWidget(self.sw_state)
+        hint = QLabel("Watches running programs and applies the matching preset. "
+                      f"User service {SERVICE}.", objectName="Muted")
+        hint.setWordWrap(True)
+        s.addWidget(hint)
         row = QHBoxLayout()
-        self.svc_label = QLabel("checking…")
-        row.addWidget(self.svc_label)
-        row.addStretch(1)
-        for label, args in (
-            ("Start", ("start",)),
-            ("Stop", ("stop",)),
-            ("Enable at login", ("enable", "--now")),
-            ("Disable at login", ("disable",)),
-        ):
-            btn = QPushButton(label)
-            btn.clicked.connect(lambda _, a=args: self.service_action(a))
-            row.addWidget(btn)
-        outer.addLayout(row)
+        for label, args in (("Start", ("start",)), ("Stop", ("stop",)),
+                            ("Restart", ("restart",))):
+            button = QPushButton(label)
+            button.clicked.connect(lambda _c=False, a=args: self.service(a))
+            row.addWidget(button)
+        s.addLayout(row)
+        self.login = QCheckBox("Start at login")
+        self.login.clicked.connect(
+            lambda on: self.service(("enable", "--now") if on else ("disable",)))
+        s.addWidget(self.login)
+        s.addStretch(1)
+        cards.addWidget(sw, 1)
 
-        row2 = QHBoxLayout()
-        self.remapper_label = QLabel("checking…")
-        row2.addWidget(self.remapper_label)
-        row2.addStretch(1)
-        restart = QPushButton("Restart both services")
-        restart.setToolTip(
-            "Restarts input-remapper.service, then the auto-switch service so it "
-            "re-applies the current profile.\n\n"
-            + ("Passwordless sudo is configured, so this runs silently."
-               if passwordless_sudo() else
-               "This needs root: your desktop will ask for a password."))
-        restart.clicked.connect(self.restart_both)
-        row2.addWidget(restart)
+        en = QFrame(objectName="Card")
+        e = QVBoxLayout(en)
+        e.setContentsMargins(16, 14, 16, 14)
+        e.addWidget(QLabel("<b>Remapping engine</b>"))
+        self.en_state = QLabel()
+        self.en_state.setWordWrap(True)
+        e.addWidget(self.en_state)
+        hint = QLabel(f"Grabs the devices and runs the mappings. System service "
+                      f"{ENGINE_SERVICE}.", objectName="Muted")
+        hint.setWordWrap(True)
+        e.addWidget(hint)
+        row = QHBoxLayout()
+        restart = QPushButton("Restart engine")
+        restart.setToolTip("Only needed if something misbehaves. Needs root"
+                           + (" (passwordless sudo is set up)." if passwordless_sudo()
+                              else ": your desktop will ask for a password."))
+        restart.clicked.connect(self.restart_engine)
+        row.addWidget(restart)
+        release = QPushButton("Release all keys")
+        release.setToolTip("Send a key-up for everything the engine is holding down")
+        release.clicked.connect(lambda: self.win.notify(
+            "released every key the engine held" if release_all_keys()
+            else "the engine didn't answer"))
+        row.addWidget(release)
+        unstick = QPushButton("Unstick keys…")
+        unstick.setToolTip("A key whose release never arrived stays down in every "
+                           "application. This makes the device disconnect and come "
+                           "back, which clears it.")
+        unstick.clicked.connect(self.unstick_keys)
+        row.addWidget(unstick)
+        e.addLayout(row)
+        e.addStretch(1)
+        cards.addWidget(en, 1)
+        v.addLayout(cards)
 
-        # The log is useful when something misbehaves and just noise otherwise,
-        # so it starts collapsed and remembers whichever you chose.
-        self.log_toggle = QPushButton("Show log")
-        self.log_toggle.setCheckable(True)
-        self.log_toggle.setToolTip("Show the auto-switch service log")
-        self.log_toggle.toggled.connect(self.toggle_log)
-        row2.addWidget(self.log_toggle)
-        outer.addLayout(row2)
+        logs = QHBoxLayout()
+        logs.addWidget(QLabel("<b>Log</b>"))
+        self.which = QComboBox()
+        self.which.addItems(["Auto-switch", "Engine"])
+        self.which.currentIndexChanged.connect(self.show_log)
+        logs.addWidget(self.which)
+        logs.addStretch(1)
+        v.addLayout(logs)
+        self.logs = QStackedWidget()
+        for unit, user in ((SERVICE, True), (ENGINE_SERVICE, False)):
+            view = QPlainTextEdit(readOnly=True)
+            view.setMaximumBlockCount(800)
+            self.logs.addWidget(view)
+            self.follow(unit, user, view)
+        v.addWidget(self.logs, 1)
 
-        self.log = QPlainTextEdit(readOnly=True)
-        self.log.setMaximumBlockCount(500)
-        self.log.setFont(QFont("monospace"))
-        self.log.setMinimumHeight(120)
-        self.log.setVisible(False)
-        outer.addWidget(self.log, 1)
-        return box
+    def follow(self, unit, user, view):
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        proc.readyReadStandardOutput.connect(
+            lambda: [view.appendPlainText(line) for line in
+                     bytes(proc.readAllStandardOutput()).decode("utf-8", "replace")
+                     .splitlines()])
+        proc.start("journalctl", (["--user"] if user else [])
+                   + ["-u", unit, "-n", "80", "-f", "--no-pager", "-o", "short"])
+        self.procs[unit] = proc
 
-    def service_action(self, args):
-        code, out = systemctl(*args, SERVICE)
-        self.status.showMessage(
-            f"systemctl --user {' '.join(args)} {SERVICE}: "
-            + ("ok" if code == 0 else out), 8000)
-        self.refresh_service_status()
+    def show_log(self, index):
+        self.logs.setCurrentIndex(index)
 
-    def run_reload(self):
-        """Persist the config, then reload_remapper() behind a wait cursor.
-
-        Saving first is essential: the switcher re-reads config.txt on start, so
-        restarting it with unsaved rows would apply the old file.
-        """
-        if self.dirty and not self.save_config():
-            return "config not saved — nothing restarted"
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            return reload_remapper()
-        finally:
-            QApplication.restoreOverrideCursor()
-            self.refresh_service_status()
-
-    def toggle_log(self, shown):
-        """Collapse the service pane down to its buttons when the log is hidden."""
-        self.log.setVisible(shown)
-        self.log_toggle.setText("Hide log" if shown else "Show log")
-        splitter = self.centralWidget()
-        if isinstance(splitter, QSplitter):
-            top, bottom = splitter.sizes()
-            total = top + bottom
-            wanted = max(240, total // 3) if shown else \
-                self.service_box.sizeHint().height()
-            splitter.setSizes([max(120, total - wanted), wanted])
-
-    def restart_both(self):
-        self.status.showMessage(self.run_reload(), 15000)
-
-    def refresh_service_status(self):
+    def refresh(self, status):
         active = systemctl("is-active", SERVICE, check_output=True)
         enabled = systemctl("is-enabled", SERVICE, check_output=True)
-        color = "#2e7d32" if active == "active" else "#d13438"
-        self.svc_label.setText(
-            f"<b>Auto-switch:</b> <span style='color:{color}'>{active}</span> "
-            f"&nbsp;·&nbsp; <b>At login:</b> {enabled}")
+        color = GOOD if active == "active" else BAD
+        self.sw_state.setText(f"<span style='color:{color}; font-size:13pt'>● {active}</span>")
+        self.login.setChecked(enabled == "enabled")
+        running = status.get("version")
+        self.version.setText(f"TuxSwitch {ENGINE.VERSION}" + (
+            f" · engine {running}" if running and running != ENGINE.VERSION else ""))
+        if status.get("ok"):
+            paused = status.get("paused")
+            devices = status.get("devices") or []
+            lines = "<br>".join(
+                f"{short_name(d['device'])}: <b>{d['preset']}</b> "
+                f"<span style='color:{MUTED}'>({len(d['nodes'])} interface(s))</span>"
+                for d in devices) or f"<span style='color:{MUTED}'>no preset applied yet</span>"
+            state = ("paused", WARN) if paused else ("running", GOOD)
+            self.en_state.setText(f"<span style='color:{state[1]}; font-size:13pt'>● "
+                                  f"{state[0]}</span><br>{lines}")
+        else:
+            self.en_state.setText(
+                f"<span style='color:{BAD}; font-size:13pt'>● not answering</span><br>"
+                f"<span style='color:{MUTED}'>{status.get('error', '')}</span>")
 
-        remapper = systemctl("is-active", REMAPPER_SERVICE, check_output=True, system=True)
-        color = "#2e7d32" if remapper == "active" else "#d13438"
-        self.remapper_label.setText(
-            f"<b>Input Remapper:</b> <span style='color:{color}'>{remapper}</span> "
-            f"&nbsp;·&nbsp; <i>{REMAPPER_SERVICE} (system unit)</i>")
+    def service(self, args):
+        code, out = systemctl(*args, SERVICE)
+        self.win.notify(f"auto-switch {' '.join(args)}: " + ("ok" if code == 0 else out))
+        self.win.refresh_status()
 
-    def start_log(self):
-        self.log_proc = QProcess(self)
-        self.log_proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
-        self.log_proc.readyReadStandardOutput.connect(self.read_log)
-        self.log_proc.start("journalctl",
-                            ["--user", "-u", SERVICE, "-n", "60", "-f", "--no-pager"])
+    def restart_engine(self):
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            code, out, how = run_privileged(["systemctl", "restart", ENGINE_SERVICE])
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.win.notify("engine restarted" if code == 0 else
+                        "engine NOT restarted (authorization declined)" if how == "denied"
+                        else f"engine restart failed: {(out or '').strip()[:120]}")
+        QTimer.singleShot(1500, self.win.refresh_status)
 
-    def read_log(self):
-        data = bytes(self.log_proc.readAllStandardOutput()).decode("utf-8", "replace")
-        for line in data.splitlines():
-            self.log.appendPlainText(line)
+    def unstick_keys(self):
+        devices = [d for d in all_device_names() if device_nodes(d)]
+        if not devices:
+            QMessageBox.information(self, "No devices", "No input devices were found.")
+            return
+        every = "All devices"
+        choices = devices + ([every] if len(devices) > 1 else [])
+        current = self.win.device if self.win.device in choices else choices[0]
+        choice, ok = QInputDialog.getItem(
+            self, "Unstick keys",
+            "A key whose release never arrived stays down for the whole session, in "
+            "every application.\n\nKey state belongs to the device that sent it, so "
+            "the fix is to make it disconnect and come back. It will be unavailable "
+            "for a second or two.\n\nWhich device has the stuck key?",
+            choices, choices.index(current), False)
+        if not ok:
+            return
+        targets = devices if choice == every else [choice]
+        paused = bool(engine_send("pause", seconds=30).get("ok"))
+        release_all_keys()
+        done, failed = [], []
+        try:
+            for name in targets:
+                good, message = reset_input_device(name)
+                (done if good else failed).append(message)
+            time.sleep(2.5)
+        finally:
+            if paused:
+                engine_send("resume")
+        self.win.notify("; ".join(done + [f"failed: {f}" for f in failed]))
+        if failed and not done:
+            QMessageBox.warning(self, "Could not reset the device", "\n".join(failed))
 
-    # ---------------- lifecycle ----------------
+    def stop(self):
+        for proc in self.procs.values():
+            proc.kill()
+            proc.waitForFinished(1000)
+
+
+# ---------------- main window ----------------
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(DISPLAY_NAME)
+        self.resize(1320, 800)
+        self.device = None
+        self.preset_name = None
+        self.data = None
+        self.dirty = False
+        self.generated = False
+        self.connected = set()
+        self.status_cache = {}
+        self.declined_defaults = set()
+        self.watcher = None
+
+        root = QWidget()
+        h = QHBoxLayout(root)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(0)
+
+        side = QFrame(objectName="Sidebar")
+        side.setFixedWidth(250)
+        s = QVBoxLayout(side)
+        s.setContentsMargins(0, 8, 0, 12)
+        brand_row = QHBoxLayout()
+        brand_row.setContentsMargins(18, 10, 0, 6)
+        brand_row.setSpacing(10)
+        logo = QLabel()
+        logo_icon = QIcon(str(SCRIPT_DIR / "icons" / f"{APP_NAME}.svg"))
+        if not logo_icon.isNull():
+            logo.setPixmap(logo_icon.pixmap(28, 28))
+            brand_row.addWidget(logo)
+        brand_row.addWidget(QLabel("TuxSwitch", objectName="H2"))
+        brand_row.addStretch(1)
+        s.addLayout(brand_row)
+        s.addWidget(QLabel("DEVICES", objectName="Section"))
+        self.devices = QListWidget()
+        self.devices.setItemDelegate(DeviceDelegate(self.devices))
+        self.devices.setMouseTracking(True)
+        self.devices.currentRowChanged.connect(self.device_chosen)
+        s.addWidget(self.devices, 1)
+        s.addWidget(QLabel("SWITCHING", objectName="Section"))
+        self.nav = QListWidget()
+        self.nav.addItems(["Game rules", "Status"])
+        self.nav.setFixedHeight(84)
+        self.nav.currentRowChanged.connect(self.nav_chosen)
+        s.addWidget(self.nav)
+        self.engine_dot = QPushButton(objectName="Ghost")
+        self.engine_dot.setStyleSheet("text-align: left; padding-left: 18px;")
+        self.engine_dot.clicked.connect(lambda: self.nav.setCurrentRow(1))
+        s.addWidget(self.engine_dot)
+        h.addWidget(side)
+
+        self.center = QStackedWidget()
+        self.page = DevicePage()
+        self.rules = RulesPage(self)
+        self.status_page = StatusPage(self)
+        for widget in (self.page, self.rules, self.status_page):
+            self.center.addWidget(widget)
+        h.addWidget(self.center, 1)
+
+        self.panel = MappingPanel()
+        h.addWidget(self.panel)
+        self.setCentralWidget(root)
+
+        p = self.page
+        p.preset.currentTextChanged.connect(self.preset_chosen)
+        p.canvas.selected.connect(self.key_chosen)
+        p.canvas.changed.connect(self.layout_changed)
+        p.learn.clicked.connect(self.learn_layout)
+        p.arrange.toggled.connect(self.toggle_arrange)
+        p.save.clicked.connect(self.save_preset)
+        p.preset_menu.clicked.connect(self.preset_actions)
+        self.panel.edited.connect(self.output_edited)
+        self.rules.changed.connect(self.update_nav)
+        QShortcut(QKeySequence.StandardKey.Save, self, activated=self.save_current)
+
+        self.rules.reload()
+        self.refresh_status()
+        self.fill_devices()
+        self.warn_about_other_configs()
+        self.timer = QTimer(self, interval=3000, timeout=self.refresh_status)
+        self.timer.start()
+
+    def notify(self, message):
+        if message:
+            self.statusBar().showMessage(message, 12000)
+
+    # sidebar --------------------------------------------------------------
+    def refresh_status(self):
+        status = engine_send("status")
+        self.status_cache = {d["device"]: d for d in status.get("devices") or []}
+        if status.get("ok"):
+            state, color = (("paused", WARN) if status.get("paused") else ("running", GOOD))
+        else:
+            state, color = "not running", BAD
+        self.engine_dot.setText(f"●  Engine {state}")
+        self.engine_dot.setStyleSheet(f"text-align: left; padding-left: 18px; color: {color};")
+        for row in range(self.devices.count()):
+            item = self.devices.item(row)
+            item.setData(Qt.ItemDataRole.UserRole + 1,
+                         self.device_text(item.data(Qt.ItemDataRole.UserRole)))
+        if self.device and self.center.currentWidget() is self.page:
+            self.update_device_status()
+        if self.watcher:
+            self.watcher.ensure()
+        if self.center.currentWidget() is self.status_page:
+            self.status_page.refresh(status)
+
+    def device_text(self, device):
+        live = self.status_cache.get(device)
+        if live:
+            return short_name(device), live["preset"], GOOD
+        if device in self.connected:
+            return short_name(device), "connected", MUTED
+        return short_name(device), "not connected", BORDER
+
+    def fill_devices(self, select=None):
+        kinds = dict(ENGINE.mappable_devices())
+        self.connected = set(kinds)
+        with_presets = [d for d in known_devices() if presets_for(d)]
+        in_rules = [d for d in self.rules.devices() if d not in with_presets]
+        useful = {n for n, k in kinds.items() if set(k) & {"keyboard", "mouse", "gamepad"}}
+        names = with_presets + in_rules + sorted(useful - set(with_presets) - set(in_rules))
+        select = select or self.device or load_gui_state().get("device")
+        self.devices.blockSignals(True)
+        self.devices.clear()
+        for name in names:
+            item = QListWidgetItem()
+            item.setData(Qt.ItemDataRole.UserRole, name)
+            item.setData(Qt.ItemDataRole.UserRole + 1, self.device_text(name))
+            item.setToolTip(name)
+            self.devices.addItem(item)
+        self.devices.blockSignals(False)
+        if names:
+            self.devices.setCurrentRow(names.index(select) if select in names else 0)
+
+    def update_nav(self):
+        item = self.nav.item(0)
+        item.setText("Game rules" + ("  •" if self.rules.dirty else ""))
+
+    def nav_chosen(self, row):
+        if row < 0:
+            return
+        self.devices.blockSignals(True)
+        self.devices.setCurrentRow(-1)
+        self.devices.clearSelection()
+        self.devices.blockSignals(False)
+        self.center.setCurrentWidget(self.rules if row == 0 else self.status_page)
+        self.panel.hide()
+        if row == 1:
+            self.refresh_status()
+
+    def show_device(self, device, preset=None):
+        """Jump to a device (and preset) from elsewhere, e.g. a rule."""
+        for row in range(self.devices.count()):
+            if self.devices.item(row).data(Qt.ItemDataRole.UserRole) == device:
+                if self.devices.currentRow() == row:
+                    self.device_chosen(row)      # no signal when already current
+                else:
+                    self.devices.setCurrentRow(row)
+                if self.device != device:        # change refused (unsaved edits)
+                    return
+                if preset and preset in presets_for(device):
+                    self.page.preset.setCurrentText(preset)
+                return
+
+    def device_chosen(self, row):
+        if row < 0:
+            return
+        device = self.devices.item(row).data(Qt.ItemDataRole.UserRole)
+        if device != self.device and not self.confirm_discard():
+            self.devices.blockSignals(True)
+            for r in range(self.devices.count()):
+                if self.devices.item(r).data(Qt.ItemDataRole.UserRole) == self.device:
+                    self.devices.setCurrentRow(r)
+            self.devices.blockSignals(False)
+            return
+        self.nav.blockSignals(True)
+        self.nav.setCurrentRow(-1)
+        self.nav.clearSelection()
+        self.nav.blockSignals(False)
+        self.center.setCurrentWidget(self.page)
+        self.panel.show()
+        self.device = device
+        save_gui_state({"device": device})
+        if self.watcher is None or self.watcher.device != device:
+            if self.watcher:
+                self.watcher.stop()
+            self.page.canvas.held.clear()
+            self.watcher = KeyWatcher(device, self)
+            self.watcher.key.connect(self.physical_key)
+        p = self.page
+        p.title.setText(short_name(device))
+        p.title.setToolTip(device)
+        p.arrange.setChecked(False)
+        self.fill_presets()
+        self.update_device_status()
+
+    def fill_presets(self, select=None):
+        p = self.page
+        presets = presets_for(self.device)
+        live = self.status_cache.get(self.device, {}).get("preset")
+        for candidate in (select, live, DEFAULT_PRESET):
+            if candidate in presets:
+                select = candidate
+                break
+        p.preset.blockSignals(True)
+        p.preset.clear()
+        p.preset.addItems(presets)
+        if select in presets:
+            p.preset.setCurrentText(select)
+        p.preset.blockSignals(False)
+        self.preset_chosen(p.preset.currentText())
+
+    def physical_key(self, code, down):
+        canvas = self.page.canvas
+        canvas.key_event(code, down)
+        if down and canvas.arrange and not canvas.has_key(code):
+            self.notify(f"{key_label(code)} ({ENGINE.code_name(code)}) isn't in the "
+                        "layout — Learn layout adds every key you press")
+
+    def update_device_status(self):
+        live = self.status_cache.get(self.device)
+        if live:
+            text = (f"Active preset: <b>{live['preset']}</b> · "
+                    f"{len(live['nodes'])} interface(s) held by the engine")
+        elif self.device in self.connected:
+            text = "Connected · no preset applied"
+        else:
+            text = "Not connected"
+        self.page.status.setText(text)
+
+    # preset ---------------------------------------------------------------
+    def preset_chosen(self, name):
+        if name and name != self.preset_name and self.data is not None \
+                and not self.confirm_discard():
+            self.page.preset.blockSignals(True)
+            self.page.preset.setCurrentText(self.preset_name)
+            self.page.preset.blockSignals(False)
+            return
+        self.panel.show_nothing()
+        self.page.canvas.current = None
+        self.preset_name = name or None
+        self.data, notes = None, []
+        if name:
+            try:
+                self.data, notes = read_preset(PRESET_DIR / self.device / f"{name}.json",
+                                               self.device)
+            except (OSError, ValueError) as exc:
+                notes = [f"could not read it: {exc}"]
+        if self.data is None:
+            self.data = ENGINE.new_preset(self.device)
+        self.set_dirty(False)
+        self.refresh_used_by()
+        self.refresh_layout(notes)
+
+    def refresh_used_by(self):
+        name = self.preset_name
+        rules = [r[0] for r in self.rules.rules if r[1] == self.device and r[2] == name]
+        chips = []
+        for process in rules[:4]:
+            chip = QPushButton("When nothing else runs" if process == DEFAULT_KEY
+                               else process, objectName="Chip")
+            chip.setToolTip("Open in Game rules")
+            chip.clicked.connect(self.open_rules_for_device)
+            chips.append(chip)
+        if len(rules) > 4:
+            more = QPushButton(f"+{len(rules) - 4}", objectName="Chip")
+            more.clicked.connect(self.open_rules_for_device)
+            chips.append(more)
+        if not rules and name:
+            hint = QPushButton("no game uses this preset — add one", objectName="Chip")
+            hint.clicked.connect(self.open_rules_for_device)
+            chips.append(hint)
+        clear_layout(self.page.used_by)
+        for chip in chips:
+            self.page.used_by.addWidget(chip)
+
+    def open_rules_for_device(self):
+        if not self.confirm_discard():
+            return
+        self.nav.setCurrentRow(0)
+        self.rules.scroll_to(self.device)
+
+    def single_key_mappings(self):
+        out = {}
+        for index, entry in enumerate(self.data.get("mappings") or []):
+            trigger = trigger_list(entry)
+            if len(trigger) == 1 and ENGINE.symbol_code(trigger[0]):
+                out[ENGINE.symbol_code(trigger[0])] = index
+        return out
+
+    def refresh_layout(self, notes=()):
+        p = self.page
+        layout = load_layout(self.device)
+        mapped = self.single_key_mappings()
+        entries = self.data.get("mappings") or []
+        self.generated = layout is None
+        if layout is None:
+            layout = grid_layout(self.device, sorted(mapped), 5)
+
+        if not presets_for(self.device):
+            p.set_banner(f"“{short_name(self.device)}” has no presets yet.",
+                         f"Create {DEFAULT_PRESET}", self.create_default_preset)
+        elif notes:
+            p.set_banner(" · ".join(notes))
+        elif self.generated:
+            p.set_banner("No layout for this device yet — showing only its mapped keys. "
+                         "Learn it by pressing every key once.",
+                         "Learn layout…", self.learn_layout)
+        elif self.device not in self.declined_defaults and \
+                not any(r[0] == DEFAULT_KEY and r[1] == self.device
+                        for r in self.rules.rules):
+            p.set_banner("Nothing switches this device back when no game is running.",
+                         "Add fallback", self.add_fallback)
+        else:
+            p.set_banner(None)
+
+        canvas = p.canvas
+        canvas.mapped = {code: summarize_output(entries[i].get("output"))
+                         for code, i in mapped.items()}
+        canvas.problems = set()
+        for code, i in mapped.items():
+            try:
+                ENGINE.compile_output(entries[i].get("output"))
+            except ENGINE.MacroError:
+                canvas.problems.add(code)
+        canvas.set_layout(layout)
+
+        in_layout = {canvas.tile_code(t) for t in canvas.tiles()}
+        chips = []
+        for entry in entries:
+            codes = [ENGINE.symbol_code(t) for t in trigger_list(entry)]
+            if len(codes) == 1 and codes[0] in in_layout:
+                continue
+            label = " + ".join(key_label(c) if c else "?" for c in codes)
+            button = QPushButton(f"{label}  →  {summarize_output(entry.get('output'))}")
+            if len(codes) == 1 and codes[0]:
+                button.setToolTip("Not in the layout — click to edit, or add it with "
+                                  "Learn layout")
+                button.clicked.connect(lambda _c=False, c=codes[0]: self.key_chosen(c))
+            else:
+                button.setToolTip("Key combinations are edited in the classic editor")
+                button.clicked.connect(self.open_classic_editor)
+            chips.append(button)
+        p.extra_title.setVisible(bool(chips))
+        clear_layout(p.extra)
+        for chip in chips:
+            p.extra.addWidget(chip)
+        p.extra.addStretch(1)
+        for widget in (p.learn, p.arrange, p.save, p.preset, p.preset_menu):
+            widget.setEnabled(True)
+        p.save.setEnabled(self.dirty)
+        p.learn.setEnabled(self.device in self.connected)
+        p.learn.setToolTip("Press every key on the device to build its layout"
+                           if self.device in self.connected else "Plug the device in first")
+
+    def key_chosen(self, code):
+        canvas = self.page.canvas
+        canvas.current = code
+        canvas.update()
+        label = next((t.get("label") for t in canvas.tiles()
+                      if canvas.tile_code(t) == code), key_label(code))
+        index = self.single_key_mappings().get(code)
+        output = self.data["mappings"][index].get("output") if index is not None else ""
+        self.panel.show_key(code, label, output)
+
+    def output_edited(self, code, text):
+        mappings = self.data.setdefault("mappings", [])
+        index = self.single_key_mappings().get(code)
+        if text and index is None:
+            mappings.append({"trigger": [ENGINE.code_name(code)], "output": text})
+        elif text:
+            mappings[index]["output"] = text
+        elif index is not None:
+            del mappings[index]
+        self.set_dirty(True)
+        canvas = self.page.canvas
+        if text:
+            canvas.mapped[code] = summarize_output(text)
+            try:
+                ENGINE.compile_output(text)
+                canvas.problems.discard(code)
+            except ENGINE.MacroError:
+                canvas.problems.add(code)
+        else:
+            canvas.mapped.pop(code, None)
+            canvas.problems.discard(code)
+        canvas.update()
+
+    def set_dirty(self, dirty):
+        self.dirty = dirty
+        self.page.save.setEnabled(dirty)
+        self.page.save.setText("Save" + (" •" if dirty else ""))
+
+    def confirm_discard(self):
+        if not self.dirty:
+            return True
+        answer = QMessageBox.question(
+            self, "Unsaved changes", f"Save your changes to “{self.preset_name}” first?",
+            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard
+            | QMessageBox.StandardButton.Cancel)
+        if answer == QMessageBox.StandardButton.Cancel:
+            return False
+        if answer == QMessageBox.StandardButton.Save:
+            return self.save_preset()
+        self.set_dirty(False)
+        return True
+
+    def save_current(self):
+        if self.center.currentWidget() is self.rules:
+            if self.rules.dirty:
+                self.rules.save()
+        elif self.dirty:
+            self.save_preset()
+
+    def save_preset(self):
+        """Write the preset (backup first) and re-apply it if it is in use."""
+        if not self.preset_name:
+            return False
+        problems = ENGINE.check_preset(self.data)
+        if problems:
+            QMessageBox.warning(self, "Not saved", "\n".join(
+                f"Mapping {i + 1}: {e}" if i is not None else e for i, e in problems[:6]))
+            return False
+        entries = self.data.get("mappings") or []
+        left = ENGINE.symbol_code("BTN_LEFT")
+        takes_click = any([ENGINE.symbol_code(t) for t in trigger_list(e)] == [left]
+                          for e in entries)
+        gives_click = any("btn_left" in (e.get("output") or "").lower() for e in entries)
+        if takes_click and not gives_click and QMessageBox.warning(
+                self, "This would disable left click",
+                "This preset remaps the left mouse button and nothing in it produces a "
+                "left click — while it's applied you couldn't click anything, including "
+                "this window.\n\nSave anyway?",
+                QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel) != QMessageBox.StandardButton.Save:
+            return False
+        path = PRESET_DIR / self.device / f"{self.preset_name}.json"
+        if path.is_file():
+            target = backup_dir() / self.device
+            try:
+                target.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, target / f"{path.name}.{time.strftime('%Y%m%d-%H%M%S')}")
+            except OSError:
+                pass
+        try:
+            ENGINE.write_preset(path, self.data)
+        except OSError as exc:
+            QMessageBox.critical(self, "Could not save", str(exc))
+            return False
+        self.set_dirty(False)
+        note = ""
+        if active_preset(self.device) == self.preset_name:
+            _ok, note = apply_now(self.device, self.preset_name)
+        self.notify(f"Saved “{self.preset_name}”" + (f" and {note}" if note else ""))
+        return True
+
+    def preset_actions(self):
+        p = self.page
+        menu = QMenu(self)
+        new = menu.addAction("New preset…")
+        rename = menu.addAction("Rename…")
+        delete = menu.addAction("Delete…")
+        rename.setEnabled(bool(self.preset_name) and self.preset_name != DEFAULT_PRESET)
+        delete.setEnabled(bool(self.preset_name) and self.preset_name != DEFAULT_PRESET)
+        menu.addSeparator()
+        apply_ = menu.addAction("Apply now")
+        apply_.setEnabled(bool(self.preset_name) and self.device in self.connected)
+        apply_.setToolTip("Until a game rule switches it again")
+        classic = menu.addAction("Open in classic editor (key combinations)…")
+        classic.setEnabled(bool(self.preset_name))
+        chosen = menu.exec(p.preset_menu.mapToGlobal(p.preset_menu.rect().bottomLeft()))
+        if chosen is new:
+            self.new_preset()
+        elif chosen is rename:
+            self.rename_preset()
+        elif chosen is delete:
+            self.delete_current_preset()
+        elif chosen is apply_:
+            if self.dirty and not self.save_preset():
+                return
+            _ok, message = apply_now(self.device, self.preset_name)
+            self.notify(message)
+            self.refresh_status()
+        elif chosen is classic:
+            self.open_classic_editor()
+
+    def new_preset(self):
+        if not self.confirm_discard():
+            return
+        name, ok = QInputDialog.getText(self, "New preset", "Name:")
+        if not ok or not name.strip():
+            return
+        name = safe_preset_name(name)
+        if preset_exists(self.device, name):
+            QMessageBox.warning(self, "Already exists", f"“{name}” already exists.")
+            return
+        if presets_for(self.device):
+            base = choose_base_preset(self, self.device, f"“{name}”")
+            if base is None:
+                return
+            ok, message = create_preset_from(self.device, name, base)
+        else:
+            write_empty_preset(PRESET_DIR / self.device / f"{name}.json", self.device)
+            ok, message = True, f"created “{name}”"
+        self.notify(message)
+        if ok:
+            self.presets_changed(self.device, select=name)
+
+    def rename_preset(self):
+        if not self.confirm_discard():
+            return
+        old = self.preset_name
+        name, ok = QInputDialog.getText(self, "Rename preset", "New name:", text=old)
+        if not ok or not name.strip() or safe_preset_name(name) == old:
+            return
+        name = safe_preset_name(name)
+        if preset_exists(self.device, name):
+            QMessageBox.warning(self, "Already exists", f"“{name}” already exists.")
+            return
+        try:
+            (PRESET_DIR / self.device / f"{old}.json").rename(
+                PRESET_DIR / self.device / f"{name}.json")
+        except OSError as exc:
+            QMessageBox.critical(self, "Could not rename", str(exc))
+            return
+        renamed = 0
+        for rule in self.rules.rules:
+            if rule[1] == self.device and rule[2] == old:
+                rule[2] = name
+                renamed += 1
+        if renamed:
+            self.rules.save()
+        self.presets_changed(self.device, select=name)
+        self.notify(f"renamed “{old}” to “{name}”"
+                    + (f" and updated {renamed} rule(s)" if renamed else ""))
+
+    def delete_current_preset(self):
+        name = self.preset_name
+        users = [r[0] for r in self.rules.rules if r[1] == self.device and r[2] == name]
+        warning = (f"\n\n{len(users)} game rule(s) still point at it and will stop "
+                   "working until changed." if users else "")
+        if QMessageBox.question(
+                self, "Delete preset",
+                f"Delete “{name}”? It is moved to {trash_dir()}, so it can be put back."
+                + warning) != QMessageBox.StandardButton.Yes:
+            return
+        self.set_dirty(False)
+        ok, message = delete_preset(self.device, name)
+        self.notify(message)
+        self.presets_changed(self.device)
+
+    def create_default_preset(self):
+        write_empty_preset(PRESET_DIR / self.device / f"{DEFAULT_PRESET}.json", self.device)
+        self.presets_changed(self.device, select=DEFAULT_PRESET)
+        self.add_fallback()
+
+    def add_fallback(self):
+        if not preset_exists(self.device, DEFAULT_PRESET):
+            write_empty_preset(PRESET_DIR / self.device / f"{DEFAULT_PRESET}.json",
+                               self.device)
+            self.presets_changed(self.device, select=DEFAULT_PRESET)
+        if not any(r[0] == DEFAULT_KEY and r[1] == self.device for r in self.rules.rules):
+            self.rules.insert([DEFAULT_KEY, self.device, DEFAULT_PRESET])
+            self.rules.rebuild()
+            message = self.rules.save()
+            self.notify(f"added the fallback for {short_name(self.device)}"
+                        + (f" — {message}" if message else ""))
+        self.refresh_layout()
+
+    def presets_changed(self, device, select=None):
+        """Preset files were added/removed: refresh whatever shows them."""
+        if device == self.device:
+            if select is None and self.preset_name not in presets_for(device):
+                self.preset_name = None
+                self.data = None
+            self.fill_presets(select)
+        if device not in [self.devices.item(r).data(Qt.ItemDataRole.UserRole)
+                          for r in range(self.devices.count())]:
+            self.fill_devices(select=self.device)
+        self.rules.rebuild()
+
+    def rules_changed(self):
+        if self.device:
+            self.refresh_used_by()
+
+    def open_classic_editor(self):
+        if not self.preset_name or not self.confirm_discard():
+            return
+        editor = PresetEditor(self.device, self.preset_name, self)
+        editor.exec()
+        current = self.preset_name
+        self.preset_name = None
+        self.data = None
+        self.fill_presets(current)
+
+    # layout ---------------------------------------------------------------
+    def learn_layout(self):
+        if not self.device:
+            return
+        if self.device not in self.connected:
+            QMessageBox.information(self, "Not connected",
+                                    f"Plug in “{short_name(self.device)}” first.")
+            return
+        if load_layout(self.device) and QMessageBox.question(
+                self, "Learn layout",
+                "This device already has a layout. Learning it again replaces it — "
+                "continue?") != QMessageBox.StandardButton.Yes:
+            return
+        dialog = LearnDialog(self.device, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        save_layout(self.device, dialog.learned_layout())
+        self.refresh_layout()
+        self.page.arrange.setChecked(True)
+
+    def toggle_arrange(self, on):
+        canvas = self.page.canvas
+        if on and self.generated:
+            # Arranging the placeholder grid makes it the device's layout.
+            save_layout(self.device, canvas.layout_data)
+            self.generated = False
+            self.page.set_banner(None)
+        canvas.arrange = on
+        canvas.updateGeometry()
+        canvas.update()
+        self.page.arrange.setText("Done arranging" if on else "Arrange")
+
+    def layout_changed(self):
+        if not self.generated:
+            save_layout(self.device, self.page.canvas.layout_data)
+        self.refresh_layout()
+
+    # config ---------------------------------------------------------------
+    def warn_about_other_configs(self):
+        """Say so when mappings live in a config file we're not using."""
+        others = [(path, count) for path, count in config_candidates()
+                  if path != CONFIG_FILE and count > 0]
+        if not others:
+            return
+        listing = "\n".join(f"  • {path}  ({count} line(s))" for path, count in others)
+        QMessageBox.warning(
+            self, "Another config file was found",
+            f"This window is editing:\n  {CONFIG_FILE}\n\nBut these also contain "
+            f"rules:\n{listing}\n\nOnly the first file in the search order is used. "
+            "Point both halves at one file: pass --config, set $AUTOSWITCH_CONFIG, or "
+            "delete the one you don't want.")
 
     def closeEvent(self, event):
-        if self.dirty:
+        if not self.confirm_discard():
+            event.ignore()
+            return
+        if self.rules.dirty:
             answer = QMessageBox.question(
-                self, "Unsaved changes", "Save changes to config.txt before closing?",
+                self, "Unsaved game rules", "Save your game rule changes before closing?",
                 QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard
                 | QMessageBox.StandardButton.Cancel)
             if answer == QMessageBox.StandardButton.Cancel:
                 event.ignore()
                 return
-            if answer == QMessageBox.StandardButton.Save:
-                self.save_config()
-        if self.log_proc:
-            self.log_proc.kill()
-            self.log_proc.waitForFinished(1000)
+            if answer == QMessageBox.StandardButton.Save and self.rules.save() is None:
+                event.ignore()
+                return
+        self.status_page.stop()
+        if self.watcher:
+            self.watcher.stop()
         event.accept()
 
 
@@ -4751,8 +5180,10 @@ Usage: autoswitch-gui.py [--config FILE]
 Without --config the file is located exactly as auto-switch.sh locates it:
   $AUTOSWITCH_CONFIG, then $AUTOSWITCH_CONFIG_DIR/config.txt, otherwise
   config.txt beside this script — so the folder is self-contained wherever you
-  put it. Set $INPUT_REMAPPER_CONFIG_DIR to point at a non-standard Input
-  Remapper directory.
+  put it. Presets live in presets/ and device layouts in layouts/ beside
+  config.txt; set preset_dir in settings.conf or $AUTOSWITCH_PRESET_DIR to keep
+  presets elsewhere. --accent '#rrggbb' (or accent= in settings.conf) sets the
+  window's accent colour.
 """
 
 
@@ -4797,6 +5228,11 @@ def main():
     # applicationName — so leaving it set repeats the name in the title bar.
     app.setApplicationDisplayName("")
     apply_app_icon(app)
+    app.setStyle("Fusion")          # the stylesheet is drawn on top of Fusion
+    app.setStyleSheet(app_stylesheet())
+    font = QFont(app.font())
+    font.setFamilies(["Inter", "Noto Sans", font.family()])
+    app.setFont(font)
     window = MainWindow()
     window.show()
     sys.exit(app.exec())

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Saito's AutoSwitcher/Recorder for Input Remapper
-# Auto profile switcher for Input Remapper.
-# Watches for running processes and applies the matching Input Remapper preset.
+# TuxSwitch — app-aware macro system
+# Auto profile switcher.
+# Watches for running processes and applies the matching preset through the
+# remapping engine (remap-engine.py, the root system service).
 #
 # Usage: auto-switch.sh [--config FILE] {start|stop|status|restart|paths|run}
 #
@@ -30,7 +31,7 @@ XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME}/.config}"
 XDG_STATE_HOME="${XDG_STATE_HOME:-${HOME}/.local/state}"
 XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 
-APP_NAME="input-remapper-autoswitch"
+APP_NAME="tuxswitch"
 DEFAULT_CONFIG_DIR="${XDG_CONFIG_HOME}/${APP_NAME}"
 
 # --- argument parsing -------------------------------------------------------
@@ -60,7 +61,7 @@ CONFIG_DIR_RESOLVED="$(dirname "$CONFIG_FILE")"
 CHECK_INTERVAL=5          # seconds between process checks
 RELOAD_INTERVAL=60        # seconds between config reloads
 ENABLE_NOTIFICATIONS=1
-REMAPPER_CONFIG_DIR=""    # auto-detected below when empty
+PRESET_DIR=""             # presets/ beside config.txt when empty
 
 SETTINGS_FILE="${CONFIG_DIR_RESOLVED}/settings.conf"
 if [[ -f "$SETTINGS_FILE" ]]; then
@@ -72,27 +73,24 @@ if [[ -f "$SETTINGS_FILE" ]]; then
       check_interval)             [[ "$value" =~ ^[0-9]+$ ]] && CHECK_INTERVAL="$value" ;;
       reload_interval)            [[ "$value" =~ ^[0-9]+$ ]] && RELOAD_INTERVAL="$value" ;;
       notifications)              [[ "$value" =~ ^[01]$ ]] && ENABLE_NOTIFICATIONS="$value" ;;
-      input_remapper_config_dir)  [[ -n "$value" ]] && REMAPPER_CONFIG_DIR="$value" ;;
+      preset_dir)                 [[ -n "$value" ]] && PRESET_DIR="${value/#\~/$HOME}" ;;
     esac
   done < "$SETTINGS_FILE"
 fi
 
-# Input Remapper 2.x uses input-remapper-2; 1.x uses input-remapper.
-if [[ -n "${INPUT_REMAPPER_CONFIG_DIR:-}" ]]; then
-  REMAPPER_CONFIG_DIR="${INPUT_REMAPPER_CONFIG_DIR}"
-elif [[ -z "$REMAPPER_CONFIG_DIR" ]]; then
-  for candidate in "${XDG_CONFIG_HOME}/input-remapper-2" "${XDG_CONFIG_HOME}/input-remapper"; do
-    [[ -d "$candidate" ]] && { REMAPPER_CONFIG_DIR="$candidate"; break; }
-  done
-  REMAPPER_CONFIG_DIR="${REMAPPER_CONFIG_DIR:-${XDG_CONFIG_HOME}/input-remapper-2}"
+if [[ -n "${AUTOSWITCH_PRESET_DIR:-}" ]]; then
+  PRESET_DIR="${AUTOSWITCH_PRESET_DIR}"
+elif [[ -z "$PRESET_DIR" ]]; then
+  PRESET_DIR="${CONFIG_DIR_RESOLVED}/presets"
 fi
+ENGINE="${SCRIPT_DIR}/remap-engine.py"
 
-NOTIFY_APPNAME="Saito's AutoSwitcher/Recorder for Input Remapper"
+NOTIFY_APPNAME="TuxSwitch"
 STATE_DIR="${XDG_STATE_HOME}/${APP_NAME}"
 PIDFILE="${STATE_DIR}/auto-switch.pid"
 LOCKFILE="${XDG_RUNTIME_DIR}/${APP_NAME}.lock"
 
-log(){ printf '[autoswitch] %s %s\n' "$(date +'%F %T')" "$*" >&2; }
+log(){ printf '[tuxswitch] %s %s\n' "$(date +'%F %T')" "$*" >&2; }
 
 notify() {
   [[ "${ENABLE_NOTIFICATIONS}" -eq 1 ]] || return 0
@@ -109,28 +107,24 @@ is_running(){
   [[ -n "${p:-}" ]] && kill -0 "$p" 2>/dev/null
 }
 
-# Input Remapper 2.x lets an active session talk to the daemon directly; older
-# setups need root. Work out once which form actually succeeds.
-REMAPPER_CMD=()
-detect_privilege() {
-  local control; control="$(command -v input-remapper-control 2>/dev/null)"
-  if [[ -z "$control" ]]; then
-    log "input-remapper-control not found in PATH — is Input Remapper installed?"
+# The engine is a root system service; the switcher only ever talks to its
+# socket, so it needs no privileges of its own.
+engine(){ python3 "$ENGINE" --preset-dir "$PRESET_DIR" "$@"; }
+
+# The engine's pid, or nothing when it is not answering. A new pid means it
+# restarted and has forgotten every preset, so they must all be re-applied.
+engine_pid(){ python3 "$ENGINE" hello 2>/dev/null; }
+
+check_engine(){
+  if [[ ! -f "$ENGINE" ]]; then
+    log "remap-engine.py not found beside this script (${ENGINE})."
     return 1
   fi
-  if "$control" --command hello >/dev/null 2>&1; then
-    REMAPPER_CMD=("$control")
-  elif [[ "$(id -u)" -eq 0 ]]; then
-    REMAPPER_CMD=("$control")
-  elif command -v sudo >/dev/null 2>&1 && sudo -n "$control" --command hello >/dev/null 2>&1; then
-    REMAPPER_CMD=(sudo -n "$control")
-    log "Using passwordless sudo for input-remapper-control."
-  else
-    REMAPPER_CMD=("$control")
-    log "WARNING: could not reach the Input Remapper daemon unprivileged, and sudo"
-    log "         needs a password. Profile switching will probably fail. Either add"
-    log "         a NOPASSWD sudoers rule for input-remapper-control, or make sure"
-    log "         input-remapper.service is running for this session."
+  if ! python3 "$ENGINE" hello >/dev/null 2>&1; then
+    log "WARNING: the remapping engine is not answering:"
+    log "         $(python3 "$ENGINE" hello 2>&1 | tail -1)"
+    log "         Start it with: sudo systemctl enable --now ${APP_NAME}-engine.service"
+    log "         Presets are applied as soon as it is up."
   fi
   return 0
 }
@@ -168,8 +162,8 @@ paths(){
     "$([[ -f "$CONFIG_FILE" ]] || printf ' (missing)')"
   printf 'settings file:       %s%s\n' "$SETTINGS_FILE" \
     "$([[ -f "$SETTINGS_FILE" ]] || printf ' (not present, using defaults)')"
-  printf 'input-remapper dir:  %s%s\n' "$REMAPPER_CONFIG_DIR" \
-    "$([[ -d "$REMAPPER_CONFIG_DIR" ]] || printf ' (missing)')"
+  printf 'preset dir:          %s%s\n' "$PRESET_DIR" \
+    "$([[ -d "$PRESET_DIR" ]] || printf ' (missing)')"
   printf 'state dir:           %s\n' "$STATE_DIR"
   printf 'check interval:      %ss\n' "$CHECK_INTERVAL"
   printf 'reload interval:     %ss\n' "$RELOAD_INTERVAL"
@@ -210,15 +204,14 @@ run_worker(){
     [[ "$preset" == "$previous" ]] && return 0
 
     log "Switching to preset '${preset}' on device '${device}'"
-    if "${REMAPPER_CMD[@]}" --command start \
-        --config-dir "${REMAPPER_CONFIG_DIR}" \
-        --device "${device}" \
-        --preset "${preset}" >/dev/null 2>&1; then
+    local out
+    if out="$(engine apply "${device}" "${preset}" 2>&1)"; then
+      [[ -n "$out" ]] && log "$out"
       LAST_PRESET[$key]="$preset"
       notify "Profile applied" "Device: ${device}
 Preset: ${preset}"
     else
-      log "Failed to apply preset '${preset}' for device '${device}'"
+      log "Failed to apply preset '${preset}' for device '${device}': ${out}"
       notify "Profile switch failed" "Device: ${device}
 Preset: ${preset}"
     fi
@@ -264,16 +257,28 @@ Preset: ${preset}"
     if ! flock -n 9; then log "Another instance is already running. Exiting."; exit 1; fi
   fi
 
-  detect_privilege || exit 1
+  check_engine || exit 1
   load_config
+  local engine_seen=""
   log "Watching processes every ${CHECK_INTERVAL}s; reloading config every ${RELOAD_INTERVAL}s"
   log "Config file: ${CONFIG_FILE}"
-  log "Input Remapper config dir: ${REMAPPER_CONFIG_DIR}"
+  log "Preset dir: ${PRESET_DIR}"
 
   while true; do
     local now; now="$(date +%s)"
     if (( now - last_reload >= RELOAD_INTERVAL )); then
       load_config
+    fi
+
+    # An engine that restarted (update, crash, boot) has no presets loaded.
+    local pid; pid="$(engine_pid || true)"
+    if [[ -z "$pid" ]]; then
+      sleep "$CHECK_INTERVAL"; continue
+    fi
+    if [[ "$pid" != "$engine_seen" ]]; then
+      [[ -n "$engine_seen" ]] && log "Engine restarted; re-applying presets."
+      LAST_PRESET=()
+      engine_seen="$pid"
     fi
 
     local device preset

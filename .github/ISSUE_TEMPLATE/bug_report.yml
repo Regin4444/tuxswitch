@@ -17,9 +17,10 @@ body:
       label: Which part?
       options:
         - The switcher (presets not changing when a game starts)
-        - The GUI (mappings list, devices, saving)
-        - The preset editor (recording keys, macros, loop if held)
-        - Fix profile assignments
+        - The remapping engine (keys not remapped, stuck keys, a device not picked up)
+        - The GUI (devices, key layout, learning a layout, game rules, saving)
+        - Recording keys or macros, repeat / toggle / turbo
+        - Importing Input Remapper presets
         - The installer or uninstaller
         - Something else / not sure
     validations:
@@ -50,7 +51,7 @@ body:
   - type: textarea
     id: paths
     attributes:
-      label: Output of `input-remapper-autoswitch paths`
+      label: Output of `tuxswitch paths`
       description: Shows every path and setting in effect. This answers most questions on its own.
       render: text
     validations:
@@ -59,8 +60,17 @@ body:
   - type: textarea
     id: log
     attributes:
-      label: Output of `journalctl --user -u input-remapper-autoswitch -n 50`
+      label: Output of `journalctl --user -u tuxswitch -n 50`
       description: What the switcher actually did. Trim anything you would rather not share.
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: engine
+    attributes:
+      label: Output of `journalctl -u tuxswitch-engine -n 50` and `python3 remap-engine.py status`
+      description: What the remapping engine did, and which devices and presets it holds right now.
       render: text
     validations:
       required: false
@@ -68,8 +78,8 @@ body:
   - type: input
     id: system
     attributes:
-      label: Distro, desktop and Input Remapper version
-      placeholder: "Fedora 42, GNOME 48 (Wayland), input-remapper 2.2.1"
+      label: Distro, desktop and TuxSwitch version
+      placeholder: "Fedora 42, GNOME 48 (Wayland), TuxSwitch 2.0.0"
     validations:
       required: true
 

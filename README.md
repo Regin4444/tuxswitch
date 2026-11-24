@@ -1,7 +1,13 @@
-# Saito's AutoSwitcher/Recorder for Input Remapper
+# TuxSwitch
 
-Two things [Input Remapper](https://github.com/sezanzeb/input-remapper) doesn't
-do on its own:
+**App-aware macro system for Linux.**
+
+*Formerly "Saito's AutoSwitcher/Recorder for Input Remapper".*
+
+Key remapping for Linux, built around two things
+[Input Remapper](https://github.com/sezanzeb/input-remapper) didn't do on its
+own. It began as an add-on for Input Remapper and now has its own remapping
+engine, so Input Remapper is no longer needed (existing presets are imported):
 
 **Auto-switching.** Presets change automatically based on which program is
 running, so your keypad, mouse or keyboard gets the right layout the moment a
@@ -10,13 +16,34 @@ independently for each.
 
 **Macro recording.** A preset editor that records both halves of a mapping from
 real hardware: press the key to bind, then press the sequence it should produce.
-Keys, chords, mouse clicks and the pauses between them become an Input Remapper
-macro, instead of typing symbol names by hand.
+Keys, chords, mouse clicks and the pauses between them become a macro, instead
+of typing symbol names by hand.
 
-Plus a GUI for the switching rules, importing games straight from your Steam
-libraries, and repairing presets broken by a stale device ID.
+Plus a GUI for the switching rules and importing games straight from your Steam
+libraries.
 
-![Config GUI](docs/screenshot.png)
+![TuxSwitch: a learned Tartarus layout, mapped keys glowing, a key held down](docs/screenshot.png)
+
+## What's new in 2.0
+
+2.0 is a different program under the hood, and has a new name to match.
+
+- **No more Input Remapper.** Remapping is done by TuxSwitch's own engine, a
+  small root service. Your Input Remapper presets are imported on install, and
+  Input Remapper can be uninstalled afterwards.
+- **Presets follow the device, not a device node.** The old "keys mapped but do
+  nothing after a reboot or kernel update" problem is gone, and so are the
+  per-node copies and the profile-repair tool that existed to work around it.
+- **No stuck keys on a switch.** Changing presets swaps the mapping table while
+  the device stays grabbed, and a device is never grabbed while one of its keys
+  is down.
+- **A new window.** Your devices on the left, each device's real key layout in
+  the middle (learned by pressing every key once, then arranged by dragging),
+  and the selected key's mapping on the right. Keys glow as you press them.
+- **Game rules and status pages** replace the old table and service panel.
+- **Renamed from "Saito's AutoSwitcher/Recorder for Input Remapper".** Re-running
+  `install.sh` moves an existing install over by itself — services, commands,
+  menu entry and backups.
 
 ## Why this exists
 
@@ -42,15 +69,20 @@ applied; when nothing matches, that device's optional `DEFAULT` rule is used. A
 preset is only re-applied when the target actually changes, so it stays quiet and
 cheap.
 
+The remapping itself is done by **`remap-engine.py`**, a small root system
+service. It grabs the device, runs each mapping and macro, and sends the result
+from its own virtual keyboard and mouse; anything not mapped is passed straight
+through. The switcher and the GUI talk to it over a local socket that only the
+users listed in `/etc/tuxswitch/engine.conf` may use.
+
 ## Requirements
 
-- Linux with [Input Remapper](https://github.com/sezanzeb/input-remapper) **2.x**
-  (developed against 2.2.1), and at least one device with presets. The switcher
-  itself is version-agnostic, but the preset editor, macro recorder and profile
-  repair all read the 2.x preset format — see the version note below.
+- Linux, `python3` and `python-evdev` (the engine is built on it — installed
+  for the system Python, since the engine runs as root)
+- root once, at install time, to set up the engine service (sudo, doas, run0 or
+  pkexec)
 - `bash`, `pgrep` (procps), `flock` (util-linux, optional)
-- `python3` + `PyQt6` + `python-evdev` — for the GUI only; the switcher runs
-  without them
+- `PyQt6` — for the GUI only; the switcher and engine run without it
 - systemd user session for autostart — an XDG autostart entry is used otherwise
 - `notify-send` (libnotify) for desktop notifications, optional
 
@@ -60,13 +92,14 @@ your distro.
 ## Install
 
 ```sh
-git clone https://github.com/TakeyaSaito/saitos-autoswitcher-recorder-for-inputremapper.git
-cd saitos-autoswitcher-recorder-for-inputremapper
+git clone https://github.com/TakeyaSaito/tuxswitch.git
+cd tuxswitch
 ./install.sh
 ```
 
-**Everything lives in one folder.** The scripts and `config.txt` sit together,
-because each half looks for its config beside itself and nowhere else — so the
+**Everything lives in one folder.** The scripts, `config.txt` and the `presets/`
+folder sit together, because each half looks for its config beside itself and
+nowhere else — so the
 whole thing can be moved, kept on another drive, or tracked as a git checkout
 and updated with `git pull`. By default that folder is the one you ran
 `install.sh` from, and nothing is copied.
@@ -81,13 +114,29 @@ at that folder:
 | What | Where |
 |------|-------|
 | Program + config | *one folder — where you installed it* |
-| Commands | `~/.local/bin/input-remapper-autoswitch{,-gui}` |
-| Service | `$XDG_CONFIG_HOME/systemd/user/input-remapper-autoswitch.service` |
+| Commands | `~/.local/bin/tuxswitch{,-gui}` |
+| Service | `$XDG_CONFIG_HOME/systemd/user/tuxswitch.service` |
 | Menu entry + icon | `$XDG_DATA_HOME/applications/`, `.../icons/hicolor/` |
-| Preset backups | `$XDG_DATA_HOME/input-remapper-autoswitch/preset-backups/` |
+| Preset backups | `$XDG_DATA_HOME/tuxswitch/preset-backups/` |
 
-Per-user, no root, nothing written outside `$HOME`. Re-running `install.sh`
-follows the install you already have rather than relocating it; pass `--here` or
+The engine is the one part outside `$HOME`, and it is set up with root:
+
+| What | Where |
+|------|-------|
+| Engine (a root-owned copy, so what root runs can't be changed by your user) | `/usr/local/lib/tuxswitch/remap-engine.py` |
+| Engine service | `/etc/systemd/system/tuxswitch-engine.service` |
+| Who may use it | `/etc/tuxswitch/engine.conf` (`allowed_users = you`) |
+
+If Input Remapper's service is running, the installer stops and masks it — both
+can't hold the same device — and says how to undo that. Input Remapper itself
+can then be uninstalled: the installer marks `python-evdev` as explicitly
+installed (pacman, apt, dnf), because it usually came in as Input Remapper's
+dependency and "remove with unneeded dependencies" would otherwise take it too. On the first install,
+your Input Remapper presets are imported into `presets/`; the originals in
+`~/.config/input-remapper-2` are left exactly as they were. Re-running `install.sh`
+after an update replaces the engine copy and restarts it.
+
+Re-running `install.sh` also follows the install you already have rather than relocating it; pass `--here` or
 `--prefix` to move it deliberately. If you move the folder yourself, re-run
 `./install.sh` from its new home so the launchers follow.
 
@@ -96,35 +145,42 @@ Double-clicking `install.sh` in a file manager works too — it reopens itself i
 terminal so you can read the report and answer the prompt.
 
 Options: `--prefix DIR`, `--here`, `--yes`, `--no-service`, `--no-desktop`,
-`--no-start`, `--no-install-deps`, `--check`.
+`--no-start`, `--no-engine`, `--no-install-deps`, `--check`.
 
 Missing dependencies are detected and, with your confirmation, installed for you
 — it maps package names across pacman, apt, dnf, zypper, apk, xbps, emerge and
 eopkg, and escalates with sudo, doas, run0 or pkexec.
 
-Uninstall with `./uninstall.sh` (add `--purge` to drop the config too). It reads
-the installed launcher to find where everything went, so it works whichever
-layout you chose — and it never deletes the folder it is running from. Your Input
-Remapper presets are never touched.
+Uninstall with `./uninstall.sh` (add `--purge` to drop the config and presets
+too). It reads the installed launcher to find where everything went, so it works
+whichever layout you chose, removes the engine service, and never deletes the
+folder it is running from. Input Remapper's own presets are never touched.
 
 ### Running from a checkout, or anywhere
 
-You don't have to install it. Put the folder wherever you like and run it in
-place — both halves use the `config.txt` beside them, so the folder stays
-self-contained and can be moved without breaking:
+You don't have to install the user parts. Put the folder wherever you like and
+run it in place — both halves use the `config.txt` beside them, so the folder
+stays self-contained and can be moved without breaking. The engine still has to
+run as root (`./install.sh --no-service --no-desktop` sets up just that, or run
+`sudo python3 remap-engine.py daemon --allow-uid $(id -u)` by hand):
 
 ```sh
 cp config.example.txt config.txt     # optional; the GUI creates it on save
+python3 remap-engine.py import       # once: copy your Input Remapper presets
 ./auto-switch.sh start
 python3 autoswitch-gui.py
 ```
 
+`remap-engine.py` on its own is also a small command line tool:
+`status`, `apply DEVICE PRESET`, `stop DEVICE`, `pause`, `resume`, `devices`,
+`check FILE` and `import`.
+
 ## Usage
 
 ```sh
-input-remapper-autoswitch-gui                      # configure
-input-remapper-autoswitch {start|stop|status|restart|paths}
-journalctl --user -u input-remapper-autoswitch -f  # watch it switch
+tuxswitch-gui                      # configure
+tuxswitch {start|stop|status|restart|paths}
+journalctl --user -u tuxswitch -f  # watch it switch
 ```
 
 `paths` prints every path and setting in effect — the first thing to check when
@@ -132,58 +188,57 @@ something isn't being picked up.
 
 ## The GUI
 
-**Device selector** at the top scopes everything below it. Mappings for other
-devices are kept, just hidden; the counter beside it says how many. The window
-reopens on whichever device you used last.
+A dark, modern window in three parts. The accent colour is blue by default;
+set `accent=#D97757` (any colour) in `settings.conf`, or pass `--accent`.
 
-**Mappings** are `process → preset` rows. The process fragment is matched against
-the full command line, and the preset dropdown lists that device's presets. Rules
-are checked top to bottom, so order matters; `DEFAULT` is the fallback.
+**Sidebar.** Your devices, each with its live state from the engine — the preset
+it is on right now, "connected", or "not connected". Below them, **Game rules**
+and **Status**, and a dot that shows whether the engine is running.
 
-**Add mapping ▾**
+**Device page.** The device's keys drawn as its real layout. Mapped keys glow
+and say what they do at a glance — `Esc`, `⟳ F` for a key repeated while held,
+`⇄` for a toggle, `⚡` for turbo; a mapping that won't load glows red. Above it:
+the preset picker, a **⋯** menu (new, rename, delete, apply now, and the
+classic editor for key combinations), and chips naming the games that use the
+preset — click one to jump to its rules.
 
-- *From Steam library* — scans every Steam library and works out each game's real
-  executable. Unreal Engine games are matched on the actual
-  `…/Binaries/Win64/<Game>-Win64-Shipping.exe` rather than the stub launcher in
-  the install root, which is what the process list actually shows. Every
-  candidate binary it found stays available in a dropdown, and the field is
-  editable when a game does something unusual.
-- *From running process* — pick from the live process list.
-- *Manual* — type it yourself.
+- **Learn layout…** builds the layout: press every key on the device once. Each
+  key appears as you press it, in order, so going row by row gives the right
+  grid; set the number of columns to match. Remapping is paused meanwhile. On a
+  mouse the pointer keeps working — only its buttons are learned.
+- **Arrange** lets you drag keys into place (they snap to half-key steps);
+  right-click a key to rename its label, make it wider or taller, or remove it.
+- Layouts are saved per device in `layouts/` beside `config.txt`. A device
+  without one shows just its mapped keys until you learn it.
+- Keys mapped in the preset but not in the layout, and key combinations, are
+  listed underneath.
 
-**Presets ▾** creates a preset from `Default`, creates an empty `Default` for a
-new device, and opens any preset of any device in the editor. The ✎ button on a
-row opens that row's preset directly.
+**Key panel** (right). The selected key's output — a key name, a `+`
+combination, or a macro — checked as you type. **Record key** captures one key
+or chord from any device; **Record macro** opens the macro editor. **Repeat**
+picks once, while held, toggle on/off, or turbo, with the delay between
+repeats. Saving (**Save** or Ctrl+S) keeps a timestamped backup, and if the
+preset is the one in use it is re-applied at once.
 
-**Fix profile assignments** repairs presets broken by a stale device ID — see
-below. It turns red on startup when it finds any.
+**Game rules.** One card per device: a row per program with the preset it
+switches to, in the order they are checked, and "Nothing else running" — the
+fallback — last. **＋ Add game** adds from your Steam libraries (it finds each
+game's real executable — for Unreal Engine games the
+`…/Binaries/Win64/<Game>-Win64-Shipping.exe` the process list actually shows),
+from a running program, or by typing a name; a preset that doesn't exist yet can
+be created from an existing one. ▲/▼ reorder, ✎ opens the preset, ✕ removes a
+rule (and optionally a preset nothing else uses). **Save** writes `config.txt`
+and restarts the switcher so it applies straight away.
 
-## Editing presets
-
-The editor shows a preset's mappings and, for the selected one, its input,
-output, target device and type. **Remapping is paused for as long as the editor
-is open**, so nothing is remapping your hardware while you map it, and every
-device reports its raw keys.
-
-- **Record** (input) captures the key you press on this device — hold several at
-  once for a combination. The device is grabbed exclusively so the key doesn't
-  fire while you bind it; Esc cancels.
-- **Edit** (output) opens the macro editor.
-- **Loop the output** wraps it in either `hold(…)`, which repeats while the input
-  key is held down, or `toggle(…)`, which starts on one press and stops on the
-  next so the key doesn't have to be held. A **loop delay** field paces each pass.
-- **Sends to** is detected from the output — keyboard keys to the keyboard, mouse
-  buttons to the mouse, a mix to both — using Input Remapper's own capability
-  tables. Choosing one yourself stops it being adjusted.
-- **Analog output** appears only for axis mappings, with the deadzone/gain/expo
-  knobs that go with it.
-- Anything else already on a mapping (`release_timeout`, `macro_key_sleep_ms`, …)
-  is carried through untouched on save.
+**Status.** The auto-switch service (start, stop, restart, start at login) and
+the engine (what each device is on, restart, release all keys, and **Unstick
+keys…**, which makes a device disconnect and come back to clear a key stuck
+down), with both logs.
 
 ### The macro editor
 
 Records a whole sequence — keys, chords and the pauses between them — and turns
-it into Input Remapper macro text:
+it into macro text:
 
 ```
 key(KEY_1).wait(600).hold_keys(KEY_2, KEY_3)
@@ -199,16 +254,20 @@ key(KEY_1).wait(600).hold_keys(KEY_2, KEY_3)
 - Mouse clicks are recorded too. Clicks keep working normally, and the click that
   presses **Stop** is removed from the macro along with the pause before it.
 
-> **Version note.** The recorder writes Input Remapper's 2.x macro syntax —
-> `key()`, `wait()`, `hold_keys()`, `hold()`, `toggle()` — and reads presets in
-> the 2.x format, where each mapping carries an `input_combination` with an
-> `origin_hash`. Input Remapper 1.x used a different preset format and a
-> different macro language, so the preset editor, the macro recorder and **Fix
-> profile assignments** will not work against it. Developed and tested against
-> **2.2.1**. If a future release changes the macro language again, the recorder
-> will need updating to match — it validates everything it produces through
-> Input Remapper's own `UIMapping`, so a mismatch shows up as a refused mapping
-> rather than a silently broken preset.
+### Macro language
+
+The same syntax Input Remapper uses, so macros written for it keep working:
+`key`, `key_down`, `key_up`, `wait` (with an optional random range), `repeat`,
+`hold` (no argument, a key, or a macro to loop), `hold_keys`, `modify`, `toggle`,
+`event`, `set`/`add`/`if_eq` with `$variables` (shared by every macro, as in
+Input Remapper), `if_tap`, `if_single`, `parallel`, `mouse`, `mouse_xy` and
+`wheel`, plus the old one-letter forms (`k`, `w`, `h`, …). A plain output is a
+key or a `+` combination held for as long as the input is; `disable` swallows
+the key. `if_numlock`, `if_capslock` and `mod_tap` are not supported yet, and
+inputs are keys and buttons only — no analog axes for now.
+
+Every mapping is checked by the engine's own parser when you edit it, so a typo
+shows up in the editor rather than as a key that silently does nothing.
 
 ### Safeguard: left click
 
@@ -235,8 +294,8 @@ DEFAULT|Razer Razer Tartarus V2|Default
 
 - **process fragment** — matched against the full command line with `pgrep -fi`,
   so a distinctive substring is enough. Case-insensitive.
-- **device name** — exactly as Input Remapper names it
-  (`input-remapper-control --list-devices`, or pick it from the GUI).
+- **device name** — exactly as the device names itself
+  (`python3 remap-engine.py devices`, or pick it from the GUI).
 - **preset name** — the preset file without `.json`.
 - Order matters within a device: first match wins. `#` starts a comment.
 - `DEFAULT` is that device's fallback. Optional, and each device has its own.
@@ -249,7 +308,7 @@ DEFAULT|Razer Razer Tartarus V2|Default
 check_interval=5        # seconds between process checks
 reload_interval=60      # seconds between config reloads
 notifications=1         # 0 to silence desktop notifications
-input_remapper_config_dir=   # empty = auto-detect
+preset_dir=             # empty = presets/ beside config.txt
 ```
 
 ### Where the config is looked up
@@ -266,69 +325,55 @@ anywhere in `$HOME`, and both halves read the `config.txt` sitting beside them.
 Nothing is searched for elsewhere, so there is no way to end up with the GUI and
 the switcher quietly editing different files.
 
-`$INPUT_REMAPPER_CONFIG_DIR` overrides where Input Remapper presets are read
-from.
+Presets are in `presets/<device>/<preset>.json` beside `config.txt`;
+`preset_dir` or `$AUTOSWITCH_PRESET_DIR` moves them.
 
-## Keys that are mapped but do nothing
+## Presets bind to a device by name
 
-Input Remapper stamps every mapping with an `origin_hash` identifying the exact
-`/dev/input/eventXX` it was recorded from:
+Input Remapper tied each mapping to one exact `/dev/input/eventXX` node through
+an `origin_hash`, and which node a multi-interface device sends its key presses
+from can change between boots and after kernel or firmware updates — leaving
+keys that are assigned but never fire. Presets here name the device instead, and
+the engine grabs every node of it that can report the preset's keys, whichever
+one that is today. Unplugging and replugging is picked up by itself.
 
-```python
-md5(str(device.capabilities(absinfo=False)) + device.name)
+A preset file looks like this:
+
+```json
+{
+  "format": "tuxswitch-preset",
+  "version": 1,
+  "device": "Razer Razer Tartarus V2",
+  "mappings": [
+    {"trigger": ["KEY_1"], "output": "KEY_F"},
+    {"trigger": ["KEY_LEFTSHIFT", "KEY_2"], "output": "hold(key(KEY_E).wait(50))"}
+  ]
+}
 ```
-
-It's meant to be stable across reboots and machines — but it's derived from the
-device's *reported capabilities*, so a kernel, driver or firmware update that
-changes them changes the hash. Every mapping recorded before that keeps pointing
-at a device node that no longer exists. Input Remapper still shows the key as
-assigned; it simply never fires. Re-recording the key by hand fixes that one
-mapping, which is the usual workaround.
-
-**Fix profile assignments** scans every preset, finds mappings whose
-`origin_hash` matches no connected device, and repoints them at the right live
-node. It picks the replacement by looking at which node your *working* mappings
-already use, and requires that node to actually report every key code the preset
-needs — so it can't silently move mappings onto the wrong sub-device of a
-multi-node peripheral. Nothing else in the file is touched, and originals are
-copied to `preset-backups/` first.
 
 ## Notes
 
-- **Input Remapper must be reachable.** On 2.x an active session can talk to the
-  daemon directly. If yours can't, `sudo systemctl enable --now
-  input-remapper.service` usually fixes it; failing that the switcher needs a
-  `NOPASSWD` sudoers rule for `input-remapper-control` (the installer prints the
-  exact line).
-- **`input-remapper.service` shows `failed` but remapping still works.** Only one
-  process may own the `inputremapper.Control` D-Bus name. Closing the Input
-  Remapper GTK app can leave the daemon it started running as an orphan, and that
-  orphan keeps the name — so systemd's copy exits immediately every time, and no
-  amount of restarting helps. Injection keeps working (the orphan is doing it)
-  until you close it, then stops with nothing to take over. **Restart both
-  services** in the GUI detects this — a daemon outside the
-  `input-remapper.service` cgroup — evicts it and retries. By hand:
-  `input-remapper-control --command stop-all && sudo pkill -f input-remapper-service
-  && sudo systemctl start input-remapper.service`.
-- **A daemon killed mid-keypress leaves a key stuck down**, because its virtual
-  keyboard disappears before the key-up is sent. Every restart path calls
-  `stop-all` first, and after evicting an orphan the GUI sends a key-up for every
-  key code from a scratch uinput device.
-- **Restarting Input Remapper races with the switcher**, whose every poll runs
-  `input-remapper-control` and D-Bus-activates a daemon of its own. The GUI stops
-  the switcher for the duration — worth doing by hand too.
-- **Restarting the switcher is what re-applies a profile.** It caches the
-  last-applied preset per device, so editing a preset in place needs a restart to
-  take effect. Saving from the editor does this for you.
+- **The engine must be running.** `systemctl status tuxswitch-engine`
+  and `journalctl -u tuxswitch-engine` show what it is doing;
+  `python3 remap-engine.py status` lists every device, the preset on it and the
+  nodes it holds. "another program has it grabbed" in its log usually means
+  Input Remapper's service is still running.
+- **No stuck keys on a switch.** Switching presets only swaps the mapping table;
+  the device stays grabbed throughout, and a key held at that moment is still
+  released properly. The engine never grabs a device while one of its keys is
+  down, and releases everything it holds before letting a device go.
+- **Saving a preset needs no restart.** The switcher reads a preset each time it
+  applies one, and the window re-applies the preset in use when you save it.
 - **The GUI writes `config.txt.bak`** before every save, and timestamped copies of
   presets to `preset-backups/` before changing them.
 
 ## Tested on
 
-CachyOS (Arch) with Input Remapper 2.2.1, Python 3.14, PyQt6 and KDE Plasma 6.
-The installer detects Arch, Debian/Ubuntu, Fedora and openSUSE for its dependency
-hints and otherwise falls back to generic advice. Reports from other setups —
-especially other desktops and Input Remapper 1.x — are welcome.
+CachyOS (Arch) with Python 3.14, python-evdev, PyQt6 and KDE Plasma 6; presets
+were imported from Input Remapper 2.2.1. The installer detects Arch,
+Debian/Ubuntu, Fedora and openSUSE for its dependency hints and otherwise falls
+back to generic advice. Reports from other setups — especially other desktops —
+are welcome.
 
 ## Reporting issues
 
@@ -338,9 +383,10 @@ not work, please open an issue and we will try to fix it.
 
 What helps most:
 
-- `input-remapper-autoswitch paths` — every path and setting in effect
-- `journalctl --user -u input-remapper-autoswitch -n 50` — what the switcher did
-- your distro, desktop environment and Input Remapper version
+- `tuxswitch paths` — every path and setting in effect
+- `journalctl --user -u tuxswitch -n 50` — what the switcher did
+- `journalctl -u tuxswitch-engine -n 50` — what the engine did
+- your distro and desktop environment
 - what you expected, and what happened instead
 
 Nothing is too small to report. If something was confusing rather than broken,
@@ -356,14 +402,7 @@ This is a separate project, not affiliated with or endorsed by
 [Input Remapper](https://github.com/sezanzeb/input-remapper), which is
 GPL-3.0-or-later.
 
-Nothing of Input Remapper's is bundled or redistributed here — the installer
-only asks *your* package manager to fetch it from *your* distribution's
-repositories, exactly as you would yourself.
-
-The GUI does `import inputremapper` at runtime to read and write presets through
-its own `Preset` and `UIMapping` classes, rather than reimplementing its file
-format. That is deliberate: it means presets are validated by the same code that
-consumes them. It also means the program only functions as part of a combined
-work with GPL-3.0 software on your machine. MIT permits that combination, and
-only this project's own source is distributed here — but if you fork it and ship
-the two together, the combined distribution needs to satisfy the GPL.
+No code of Input Remapper's is included, and nothing imports it. The engine is
+an independent implementation; its macro language follows Input Remapper's
+syntax on purpose, so that people's existing macros keep working, and its
+importer reads Input Remapper's preset files to convert them.

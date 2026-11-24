@@ -1,8 +1,9 @@
 #!/bin/sh
-# Uninstaller for Saito's AutoSwitcher/Recorder for Input Remapper.
+# Uninstaller for TuxSwitch.
 #
-#   ./uninstall.sh              remove the program, keep your config
-#   ./uninstall.sh --purge      remove the config and settings too
+#   ./uninstall.sh              remove the program and the engine service,
+#                               keep your config and presets
+#   ./uninstall.sh --purge      remove the config, settings and presets too
 #   ./uninstall.sh --prefix DIR if you installed somewhere non-default
 #   ./uninstall.sh --config-dir D  ditto for the config
 #
@@ -34,7 +35,8 @@ if [ -n "${AUTOSWITCH_IN_TERMINAL:-}" ]; then
   trap 'printf "\nPress Enter to close this window… "; read -r _ 2>/dev/null </dev/tty || true' EXIT
 fi
 
-APP_NAME="input-remapper-autoswitch"
+APP_NAME="tuxswitch"
+LEGACY_NAME="input-remapper-autoswitch"   # the name before TuxSwitch
 XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}
 XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}
 
@@ -46,10 +48,12 @@ PURGE=0
 # the XDG directories, or somewhere custom.
 PREFIX=""
 CONFIG_DIR=""
-if [ -r "$BIN_DIR/$APP_NAME" ]; then
-  PREFIX=$(sed -n 's|^exec "\(.*\)/auto-switch.sh".*|\1|p' "$BIN_DIR/$APP_NAME" | head -1)
-  CONFIG_DIR=$(sed -n 's|.*--config "\(.*\)/config.txt".*|\1|p' "$BIN_DIR/$APP_NAME" | head -1)
-fi
+for w in "$BIN_DIR/$APP_NAME" "$BIN_DIR/$LEGACY_NAME"; do
+  [ -r "$w" ] || continue
+  PREFIX=$(sed -n 's|^exec "\(.*\)/auto-switch.sh".*|\1|p' "$w" | head -1)
+  CONFIG_DIR=$(sed -n 's|.*--config "\(.*\)/config.txt".*|\1|p' "$w" | head -1)
+  break
+done
 # Fall back to this folder, matching install.sh's default.
 SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 [ -n "$PREFIX" ] || PREFIX="$SELF_DIR"
@@ -71,20 +75,52 @@ ok() { printf '  \033[32m✓\033[0m %s\n' "$*"; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
 if have systemctl && systemctl --user show-environment >/dev/null 2>&1; then
-  systemctl --user disable --now "$APP_NAME.service" >/dev/null 2>&1 || true
-  rm -f "$XDG_CONFIG_HOME/systemd/user/$APP_NAME.service"
+  for name in "$APP_NAME" "$LEGACY_NAME"; do
+    systemctl --user disable --now "$name.service" >/dev/null 2>&1 || true
+    rm -f "$XDG_CONFIG_HOME/systemd/user/$name.service"
+  done
   systemctl --user daemon-reload >/dev/null 2>&1 || true
   ok "service stopped and removed"
+fi
+
+# The engine: a system service, so this part needs root.
+ENGINE_UNIT="/etc/systemd/system/$APP_NAME-engine.service"
+ENGINE_LIB="/usr/local/lib/$APP_NAME"
+if [ -e "$ENGINE_UNIT" ] || [ -d "$ENGINE_LIB" ] || [ -d "/etc/$APP_NAME" ] \
+   || [ -e "/etc/systemd/system/$LEGACY_NAME-engine.service" ] || [ -d "/etc/$LEGACY_NAME" ]; then
+  ROOT_PREFIX=""
+  if [ "$(id -u)" -ne 0 ]; then
+    for c in sudo doas run0 pkexec; do have "$c" && { ROOT_PREFIX="$c"; break; }; done
+  fi
+  if ${ROOT_PREFIX:+$ROOT_PREFIX }sh -c '
+      for name in "$1" "$4"; do
+        systemctl disable --now "$name-engine.service" >/dev/null 2>&1 || true
+        rm -f "/etc/systemd/system/$name-engine.service"
+        rm -rf "/usr/local/lib/$name" "/etc/$name"
+      done
+      systemctl daemon-reload' sh "$APP_NAME" "$ENGINE_UNIT" "$ENGINE_LIB" "$LEGACY_NAME"; then
+    ok "engine service stopped and removed"
+  else
+    printf '  \033[33m!\033[0m could not remove the engine service — as root, run:\n'
+    printf '      systemctl disable --now %s-engine; rm -rf %s %s /etc/%s\n' \
+      "$APP_NAME" "$ENGINE_UNIT" "$ENGINE_LIB" "$APP_NAME"
+  fi
+  if have systemctl && [ "$(systemctl is-enabled input-remapper.service 2>/dev/null)" = masked ]; then
+    printf '  \033[33m!\033[0m input-remapper.service is still masked (the installer did that);\n'
+    printf '      to use Input Remapper again: sudo systemctl unmask --now input-remapper\n'
+  fi
 fi
 
 # Catch a non-systemd install that's still running.
 [ -x "$PREFIX/auto-switch.sh" ] && "$PREFIX/auto-switch.sh" stop >/dev/null 2>&1 || true
 
-rm -f "$BIN_DIR/$APP_NAME" "$BIN_DIR/$APP_NAME-gui"
-rm -f "$XDG_DATA_HOME/applications/$APP_NAME.desktop"
-rm -f "$XDG_DATA_HOME/icons/hicolor/scalable/apps/$APP_NAME.svg"
-rm -f "$XDG_CONFIG_HOME/autostart/$APP_NAME.desktop"
-rm -rf "${XDG_STATE_HOME:-$HOME/.local/state}/$APP_NAME"
+for name in "$APP_NAME" "$LEGACY_NAME"; do
+  rm -f "$BIN_DIR/$name" "$BIN_DIR/$name-gui"
+  rm -f "$XDG_DATA_HOME/applications/$name.desktop"
+  rm -f "$XDG_DATA_HOME/icons/hicolor/scalable/apps/$name.svg"
+  rm -f "$XDG_CONFIG_HOME/autostart/$name.desktop"
+  rm -rf "${XDG_STATE_HOME:-$HOME/.local/state}/$name"
+done
 
 # Never delete the directory this script is running from. With an in-place
 # install that is the user's own folder, holding the source and quite possibly
@@ -92,8 +128,18 @@ rm -rf "${XDG_STATE_HOME:-$HOME/.local/state}/$APP_NAME"
 if [ "$PREFIX" = "$SELF_DIR" ]; then
   ok "launchers, menu entry and service removed"
   printf '  \033[33m!\033[0m installed in place — %s was left alone; delete it yourself\n' "$PREFIX"
-elif [ -d "$PREFIX" ]; then
+elif [ -d "$PREFIX" ] && [ "$PURGE" -eq 1 ]; then
   rm -rf "$PREFIX"
+  ok "program files, launchers and menu entry removed"
+elif [ -d "$PREFIX" ]; then
+  # Only the program: config.txt, settings.conf and presets/ live in this same
+  # folder, and wiping it whole is how a config was once lost.
+  for f in auto-switch.sh autoswitch-gui.py remap-engine.py install.sh uninstall.sh \
+           config.example.txt README.md LICENSE; do
+    rm -f "$PREFIX/$f"
+  done
+  rm -rf "$PREFIX/icons" "$PREFIX/__pycache__"
+  rmdir "$PREFIX" 2>/dev/null || true
   ok "program files, launchers and menu entry removed"
 else
   ok "launchers, menu entry and service removed"
@@ -103,13 +149,14 @@ if [ "$PURGE" -eq 1 ]; then
   if [ "$CONFIG_DIR" = "$SELF_DIR" ]; then
     rm -f "$CONFIG_DIR/config.txt" "$CONFIG_DIR/config.txt.bak" \
           "$CONFIG_DIR/settings.conf"
-    ok "config.txt and settings.conf removed from $CONFIG_DIR"
+    rm -rf "$CONFIG_DIR/presets" "$CONFIG_DIR/layouts"
+    ok "config.txt, settings.conf, presets and layouts removed from $CONFIG_DIR"
   else
     rm -rf "$CONFIG_DIR"
     ok "config removed ($CONFIG_DIR)"
   fi
 else
-  printf '  \033[33m!\033[0m config kept at %s (use --purge to remove)\n' "$CONFIG_DIR"
+  printf '  \033[33m!\033[0m config and presets kept in %s (use --purge to remove)\n' "$CONFIG_DIR"
 fi
 
-printf '\nDone. Your Input Remapper presets were not touched.\n\n'
+printf '\nDone. Input Remapper'"'"'s own presets (~/.config/input-remapper-2) were not touched.\n\n'
