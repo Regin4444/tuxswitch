@@ -4311,6 +4311,52 @@ class RulesPage(QWidget):
             QTimer.singleShot(0, lambda: self.scroll.ensureWidgetVisible(card, 0, 40))
 
 
+class HiddenPage(QWidget):
+    """Devices hidden from the sidebar, with a way to bring each one back."""
+
+    def __init__(self, window):
+        super().__init__(objectName="Page")
+        self.win = window
+        v = QVBoxLayout(self)
+        v.setContentsMargins(26, 22, 26, 18)
+        v.setSpacing(10)
+        v.addWidget(QLabel("Hidden devices", objectName="H1"))
+        sub = QLabel("Hidden devices are only left out of the list — they still switch "
+                     "presets as usual. Right-click a device in the list to hide it.",
+                     objectName="Muted")
+        sub.setWordWrap(True)
+        v.addWidget(sub)
+        self.body = QVBoxLayout()
+        self.body.setSpacing(8)
+        v.addLayout(self.body)
+        v.addStretch(1)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+
+    def refresh(self):
+        # Hold focus here while the cards are replaced: if a deleted button had
+        # it, Qt hands focus on — possibly to the device list, which then
+        # selects its first device by itself and the page flips away.
+        self.setFocus()
+        clear_layout(self.body)
+        hidden = sorted(self.win.hidden, key=short_name)
+        if not hidden:
+            self.body.addWidget(QLabel("Nothing is hidden.", objectName="Muted"))
+            return
+        for device in hidden:
+            card = QFrame(objectName="Card")
+            row = QHBoxLayout(card)
+            row.setContentsMargins(14, 8, 10, 8)
+            name, sub, color = self.win.device_text(device)
+            label = QLabel(f"<b>{name}</b><br><span style='color:{color}'>●</span> "
+                           f"<span style='color:{MUTED}'>{sub}</span>")
+            label.setToolTip(device)
+            row.addWidget(label, 1)
+            show = QPushButton("Show again")
+            show.clicked.connect(lambda _c=False, d=device: self.win.unhide_device(d))
+            row.addWidget(show)
+            self.body.addWidget(card)
+
+
 class StatusPage(QWidget):
     """The two services, their controls, and their logs."""
 
@@ -4516,6 +4562,8 @@ class MainWindow(QMainWindow):
         self.status_cache = {}
         self.declined_defaults = set()
         self.watcher = None
+        # Hidden from the sidebar only; switching is unaffected.
+        self.hidden = set(load_gui_state().get("hidden_devices") or [])
 
         root = QWidget()
         h = QHBoxLayout(root)
@@ -4542,11 +4590,13 @@ class MainWindow(QMainWindow):
         self.devices.setItemDelegate(DeviceDelegate(self.devices))
         self.devices.setMouseTracking(True)
         self.devices.currentRowChanged.connect(self.device_chosen)
+        self.devices.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.devices.customContextMenuRequested.connect(self.device_menu)
         s.addWidget(self.devices, 1)
         s.addWidget(QLabel("SWITCHING", objectName="Section"))
         self.nav = QListWidget()
-        self.nav.addItems(["Game rules", "Status"])
-        self.nav.setFixedHeight(84)
+        self.nav.addItems(["Game rules", "Status", "Hidden devices"])
+        self.nav.setFixedHeight(124)
         self.nav.currentRowChanged.connect(self.nav_chosen)
         s.addWidget(self.nav)
         self.engine_dot = QPushButton(objectName="Ghost")
@@ -4559,7 +4609,8 @@ class MainWindow(QMainWindow):
         self.page = DevicePage()
         self.rules = RulesPage(self)
         self.status_page = StatusPage(self)
-        for widget in (self.page, self.rules, self.status_page):
+        self.hidden_page = HiddenPage(self)
+        for widget in (self.page, self.rules, self.status_page, self.hidden_page):
             self.center.addWidget(widget)
         h.addWidget(self.center, 1)
 
@@ -4626,6 +4677,7 @@ class MainWindow(QMainWindow):
         in_rules = [d for d in self.rules.devices() if d not in with_presets]
         useful = {n for n, k in kinds.items() if set(k) & {"keyboard", "mouse", "gamepad"}}
         names = with_presets + in_rules + sorted(useful - set(with_presets) - set(in_rules))
+        names = [n for n in names if n not in self.hidden]
         select = select or self.device or load_gui_state().get("device")
         self.devices.blockSignals(True)
         self.devices.clear()
@@ -4642,21 +4694,69 @@ class MainWindow(QMainWindow):
     def update_nav(self):
         item = self.nav.item(0)
         item.setText("Game rules" + ("  •" if self.rules.dirty else ""))
+        hidden = len(getattr(self, "hidden", ()))
+        self.nav.item(2).setText("Hidden devices" + (f"  ({hidden})" if hidden else ""))
 
     def nav_chosen(self, row):
         if row < 0:
             return
+        self.nav.setFocus()   # never leave focus to drift into the device list
         self.devices.blockSignals(True)
         self.devices.setCurrentRow(-1)
         self.devices.clearSelection()
         self.devices.blockSignals(False)
-        self.center.setCurrentWidget(self.rules if row == 0 else self.status_page)
+        self.center.setCurrentWidget(
+            (self.rules, self.status_page, self.hidden_page)[row])
+        if row == 2:
+            self.hidden_page.refresh()
         self.panel.hide()
         if row == 1:
             self.refresh_status()
 
+    def device_menu(self, pos):
+        item = self.devices.itemAt(pos)
+        if item is None:
+            return
+        device = item.data(Qt.ItemDataRole.UserRole)
+        menu = QMenu(self)
+        hide = menu.addAction(f"Hide “{short_name(device)}” from the list")
+        if menu.exec(self.devices.viewport().mapToGlobal(pos)) is hide:
+            self.hide_device(device)
+
+    def hide_device(self, device):
+        if device == self.device and not self.confirm_discard():
+            return
+        self.hidden.add(device)
+        save_gui_state({"hidden_devices": sorted(self.hidden)})
+        if device == self.device:
+            if self.watcher:
+                self.watcher.stop()
+                self.watcher = None
+            self.device = None
+            self.preset_name = None
+            self.data = None
+        self.fill_devices()
+        self.update_nav()
+        if self.devices.count() == 0:
+            self.nav.setCurrentRow(2)
+        self.notify(f"Hid “{short_name(device)}” — it still switches presets; "
+                    "Hidden devices brings it back")
+
+    def unhide_device(self, device, open_it=True):
+        self.hidden.discard(device)
+        save_gui_state({"hidden_devices": sorted(self.hidden)})
+        self.fill_devices(select=self.device)
+        self.update_nav()
+        if self.center.currentWidget() is self.hidden_page:
+            self.hidden_page.refresh()
+        if open_it:
+            self.show_device(device)
+
     def show_device(self, device, preset=None):
         """Jump to a device (and preset) from elsewhere, e.g. a rule."""
+        if device in self.hidden:          # asked for by name: bring it back
+            self.unhide_device(device, open_it=False)
+            self.notify(f"“{short_name(device)}” is shown in the list again")
         for row in range(self.devices.count()):
             if self.devices.item(row).data(Qt.ItemDataRole.UserRole) == device:
                 if self.devices.currentRow() == row:

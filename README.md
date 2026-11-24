@@ -192,8 +192,10 @@ A dark, modern window in three parts. The accent colour is blue by default;
 set `accent=#D97757` (any colour) in `settings.conf`, or pass `--accent`.
 
 **Sidebar.** Your devices, each with its live state from the engine — the preset
-it is on right now, "connected", or "not connected". Below them, **Game rules**
-and **Status**, and a dot that shows whether the engine is running.
+it is on right now, "connected", or "not connected". Right-click a device to hide
+it from the list (it still switches presets as usual); **Hidden devices** lists
+them and brings each one back. Below them, **Game rules**, **Status** and
+**Hidden devices**, and a dot that shows whether the engine is running.
 
 **Device page.** The device's keys drawn as its real layout. Mapped keys glow
 and say what they do at a glance — `Esc`, `⟳ F` for a key repeated while held,
