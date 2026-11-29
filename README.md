@@ -24,6 +24,23 @@ libraries.
 
 ![TuxSwitch: a learned Tartarus layout, mapped keys glowing, a key held down](docs/screenshot.png)
 
+## What's new in 2.1
+
+- **The scroll wheel and its tilt can be mapped.** Tilt left/right and wheel
+  up/down are trigger keys like any other: learn them into a layout, or capture
+  them with **Record input**. A tilt counts as held for as long as it is tilted,
+  so repeat-while-held, toggle and turbo work on it; each wheel notch is a
+  single tap. In presets they are `TILT_LEFT`, `TILT_RIGHT`, `WHEEL_UP` and
+  `WHEEL_DOWN` (triggers only — they can't be sent).
+- **Razer mice via openrazer.** In its normal mode a Razer Naga's firmware sends
+  a tilt as ordinary up/down scrolling, so it can't be told from the wheel. While
+  a preset maps the wheel or tilt, the engine switches the mouse into openrazer's
+  driver mode, where the tilt is reported as its own sideways scroll, and back
+  to normal mode afterwards. The DPI buttons keep changing the DPI meanwhile.
+  See [Notes](#notes).
+- Input Remapper presets with wheel or tilt triggers now import them instead of
+  leaving them out.
+
 ## What's new in 2.0
 
 2.0 is a different program under the hood, and has a new name to match.
@@ -207,7 +224,8 @@ preset — click one to jump to its rules.
 - **Learn layout…** builds the layout: press every key on the device once. Each
   key appears as you press it, in order, so going row by row gives the right
   grid; set the number of columns to match. Remapping is paused meanwhile. On a
-  mouse the pointer keeps working — only its buttons are learned.
+  mouse the pointer keeps working — only its buttons are learned, plus the
+  wheel and tilt directions you scroll or tilt.
 - **Arrange** lets you drag keys into place (they snap to half-key steps);
   right-click a key to rename its label, make it wider or taller, or remove it.
 - Layouts are saved per device in `layouts/` beside `config.txt`. A device
@@ -366,6 +384,22 @@ A preset file looks like this:
   down, and releases everything it holds before letting a device go.
 - **Saving a preset needs no restart.** The switcher reads a preset each time it
   applies one, and the window re-applies the preset in use when you save it.
+- **Wheel and tilt triggers.** A mapped wheel direction or tilt no longer
+  scrolls; directions left unmapped scroll as normal. A held tilt is released
+  once its repeats stop, so its release lands a fraction of a second after you
+  let go (the repeat delay openrazer reports, 250 ms by default, plus a little).
+  On mice without openrazer the tilt usually arrives as sideways scroll already.
+- **Razer driver mode.** For a mouse driven by openrazer, the engine writes
+  `device_mode` (driver mode) while the active preset maps the wheel or tilt,
+  and while the window is learning or recording from that mouse, and restores
+  normal mode when the preset changes, remapping is paused or the engine stops.
+  Meanwhile an unmapped tilt scrolls sideways rather than up/down. Driver mode
+  also stops the firmware handling the DPI buttons (they would arrive as
+  back/forward mouse buttons), so on a Naga Chroma the engine steps the DPI
+  itself — 800, 1800, 4500, 9000, 16000, stopping at either end — unless the
+  preset maps those buttons. If the
+  engine is killed outright, unplugging the mouse restores normal mode. Only a
+  mouse the engine switched is switched back.
 - **The GUI writes `config.txt.bak`** before every save, and timestamped copies of
   presets to `preset-backups/` before changing them.
 

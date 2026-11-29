@@ -876,6 +876,8 @@ def event_label(ev_type, code):
 
 
 def key_name(code):
+    if code in ENGINE.SCROLL_CODES:
+        return ENGINE.code_name(code)
     try:
         import evdev
         name = evdev.ecodes.bytype.get(evdev.ecodes.EV_KEY, {}).get(code)
@@ -884,6 +886,14 @@ def key_name(code):
     if isinstance(name, (list, tuple)):
         name = name[0]
     return name or str(code)
+
+
+def scroll_press(event):
+    """The wheel/tilt trigger code a scroll event stands for, or None. Only
+    the low-res half of a notch counts, so each notch is seen once."""
+    if event.type != 2 or event.code in ENGINE.HI_RES_OF:
+        return None
+    return ENGINE.scroll_trigger(event.code, event.value)
 
 
 class Recorder(QDialog):
@@ -990,6 +1000,15 @@ class Recorder(QDialog):
         digest = md5((str(device.capabilities(absinfo=False))
                       + device.name).encode()).hexdigest().lower()
         for event in events:
+            scroll = scroll_press(event)
+            if scroll is not None:
+                # No release follows a wheel notch or a tilt: it counts as
+                # pressed, and ends the capture unless a key is still held.
+                if (1, scroll) not in self._pressed:
+                    self._pressed[(1, scroll)] = digest
+                    self._refresh()
+                QTimer.singleShot(400, self._finish_unless_held)
+                continue
             if event.type != evdev.ecodes.EV_KEY:
                 continue
             if event.value == 1:      # key down
@@ -1004,6 +1023,11 @@ class Recorder(QDialog):
     def _refresh(self):
         names = " + ".join(key_name(code) for _t, code in self._pressed)
         self.captured.setText(names or "<i>waiting…</i>")
+
+    def _finish_unless_held(self):
+        held = any(dev.active_keys() for dev, _n in self._devices)
+        if not (self._combination and held):
+            self._finish()
 
     def _finish(self):
         if not self._pressed:
@@ -2442,8 +2466,8 @@ class PresetEditor(QDialog):
             if len(keys) != len(recorder.result_keys):
                 QMessageBox.warning(
                     self, "Only keys and buttons",
-                    "Only keys and buttons can be inputs for now; the axis or "
-                    "wheel movement that was recorded has been left out.")
+                    "Only keys, buttons, the wheel and its tilt can be inputs; "
+                    "the other movement that was recorded has been left out.")
             if keys:
                 mapping.input_combination = keys
             if uses_left_click_input(mapping):
@@ -2649,6 +2673,9 @@ class PresetEditor(QDialog):
         whatever it currently emits. The engine keeps its presets while paused
         (the switcher can keep running), and takes the devices back on resume.
         """
+        # First, so a Razer mouse stays in driver mode through the pause rather
+        # than flipping out of it and back (its tilt is only a tilt in there).
+        engine_send("scroll-capture", device=self.device, seconds=self.PAUSE_LIMIT_S)
         self.switcher_was_up = bool(
             engine_send("pause", seconds=self.PAUSE_LIMIT_S).get("ok"))
         # No sleep here on purpose — the recorder retries its grabs for a second,
@@ -2659,6 +2686,7 @@ class PresetEditor(QDialog):
         if getattr(self, "switcher_was_up", False):
             self.switcher_was_up = False
             engine_send("resume")
+            engine_send("scroll-capture", device=self.device, seconds=0)
 
     def closeEvent(self, event):
         self.resume_remapping()
@@ -3060,7 +3088,15 @@ FRIENDLY_KEYS = {
     "PAGEDOWN": "PgDn", "DELETE": "Del", "INSERT": "Ins", "HOME": "Home", "END": "End",
     "MIDDLE": "M click", "SIDE": "Side", "EXTRA": "Extra", "FORWARD": "Fwd",
     "BACK": "Back",
+    # Arrow first: a label too wide for its tile is cut at the end, and the
+    # direction is the part that tells these apart.
+    "TILT_LEFT": "← Tilt", "TILT_RIGHT": "→ Tilt",
+    "WHEEL_UP": "↑ Scroll", "WHEEL_DOWN": "↓ Scroll",
 }
+# Labels these keys were learned with before, which didn't fit a tile:
+# replaced on load unless the user has renamed them.
+OLD_KEY_LABELS = {"Tilt ←": "TILT_LEFT", "Tilt →": "TILT_RIGHT",
+                  "Wheel ↑": "WHEEL_UP", "Wheel ↓": "WHEEL_DOWN"}
 
 
 def key_label(code):
@@ -3103,9 +3139,13 @@ def summarize_output(output):
 
 def load_layout(device):
     try:
-        return json.loads((LAYOUT_DIR / f"{device}.json").read_text())
+        layout = json.loads((LAYOUT_DIR / f"{device}.json").read_text())
     except (OSError, ValueError):
         return None
+    for tile in (layout.get("keys") or []) if isinstance(layout, dict) else []:
+        if isinstance(tile, dict) and OLD_KEY_LABELS.get(tile.get("label")) == tile.get("code"):
+            tile["label"] = key_label(ENGINE.symbol_code(tile["code"]))
+    return layout
 
 
 def save_layout(device, layout):
@@ -3131,11 +3171,14 @@ def trigger_list(entry):
 class PauseEngine:
     """The engine lets go of every device while we listen to one."""
 
-    def __init__(self, seconds=300):
+    def __init__(self, seconds=300, device=None):
         self.seconds = seconds
+        self.device = device        # also keep its tilt apart from its wheel
         self.paused = False
 
     def __enter__(self):
+        if self.device:
+            engine_send("scroll-capture", device=self.device, seconds=self.seconds)
         self.paused = bool(engine_send("pause", seconds=self.seconds).get("ok"))
         return self
 
@@ -3143,6 +3186,8 @@ class PauseEngine:
         if self.paused:
             self.paused = False
             engine_send("resume")
+        if self.device:
+            engine_send("scroll-capture", device=self.device, seconds=0)
 
 
 def clear_layout(layout):
@@ -3235,6 +3280,11 @@ class KeyWatcher(QObject):
         for ev in events:
             if ev.type == 1 and ev.value in (0, 1):
                 self.key.emit(ev.code, ev.value)
+                continue
+            code = scroll_press(ev)
+            if code is not None:        # no release comes: flash it
+                self.key.emit(code, 1)
+                QTimer.singleShot(150, lambda c=code: self.key.emit(c, 0))
 
     def read_engine(self):
         try:
@@ -3564,7 +3614,7 @@ class LearnDialog(QDialog):
         buttons.addWidget(self.done_button)
         layout.addLayout(buttons)
 
-        self.pause = PauseEngine(600)
+        self.pause = PauseEngine(600, device)
         self.pause.__enter__()
         QTimer.singleShot(150, self.open_devices)
 
@@ -3603,7 +3653,8 @@ class LearnDialog(QDialog):
                 "plugged in, and are you in the input group?</span>")
         else:
             self.status.setText(f"Listening on {opened} interface(s)"
-                                + (" — mouse buttons still click while learning"
+                                + (" — mouse buttons still click while learning; "
+                                   "scroll and tilt the wheel to add those too"
                                    if pointer else ""))
 
     def read(self, dev):
@@ -3613,12 +3664,15 @@ class LearnDialog(QDialog):
         except OSError:
             return
         for ev in events:
-            if ev.type != evdev.ecodes.EV_KEY or ev.value != 1:
-                continue
-            if ev.code not in self.codes:
-                self.codes.append(ev.code)
+            code = scroll_press(ev)
+            if code is None:
+                if ev.type != evdev.ecodes.EV_KEY or ev.value != 1:
+                    continue
+                code = ev.code
+            if code not in self.codes:
+                self.codes.append(code)
                 self.reflow()
-            self.canvas.flash(ev.code)
+            self.canvas.flash(code)
 
     def reflow(self):
         self.canvas.set_layout(grid_layout(self.device, self.codes, self.columns.value()))
@@ -4481,7 +4535,8 @@ class StatusPage(QWidget):
             devices = status.get("devices") or []
             lines = "<br>".join(
                 f"{short_name(d['device'])}: <b>{d['preset']}</b> "
-                f"<span style='color:{MUTED}'>({len(d['nodes'])} interface(s))</span>"
+                f"<span style='color:{MUTED}'>({len(d['nodes'])} interface(s)"
+                f"{', Razer driver mode' if d.get('driver_mode') else ''})</span>"
                 for d in devices) or f"<span style='color:{MUTED}'>no preset applied yet</span>"
             state = ("paused", WARN) if paused else ("running", GOOD)
             self.en_state.setText(f"<span style='color:{state[1]}; font-size:13pt'>● "
@@ -4829,6 +4884,8 @@ class MainWindow(QMainWindow):
         if live:
             text = (f"Active preset: <b>{live['preset']}</b> · "
                     f"{len(live['nodes'])} interface(s) held by the engine")
+            if live.get("driver_mode"):
+                text += " · Razer driver mode on, so the tilt is told apart from the wheel"
         elif self.device in self.connected:
             text = "Connected · no preset applied"
         else:
