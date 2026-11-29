@@ -3864,6 +3864,27 @@ class MappingPanel(QFrame):
         v.addSpacing(8)
         v.addWidget(QLabel("<b>DPI</b>"))
         v.addWidget(self.dpi_button)
+        # The steps belong to a mouse, not to this key: see MainWindow.show_dpi_settings.
+        self.dpi_box = QWidget()
+        d = QVBoxLayout(self.dpi_box)
+        d.setContentsMargins(0, 4, 0, 0)
+        d.setSpacing(6)
+        self.dpi_steps_label = QLabel(objectName="Muted")
+        d.addWidget(self.dpi_steps_label)
+        steps_row = QHBoxLayout()
+        self.dpi_steps = QLineEdit()
+        self.dpi_steps.setPlaceholderText("800, 1800, 4500, 9000, 16000")
+        self.dpi_steps.setToolTip("What DPI up/down step through on this mouse, "
+                                  f"{ENGINE.DPI_MIN}–{ENGINE.DPI_MAX}")
+        steps_row.addWidget(self.dpi_steps, 1)
+        self.dpi_save = QPushButton("Save")
+        steps_row.addWidget(self.dpi_save)
+        d.addLayout(steps_row)
+        self.dpi_notify = QCheckBox("Show a notification when the DPI changes")
+        self.dpi_notify.setToolTip("Needs notifications on in settings.conf")
+        d.addWidget(self.dpi_notify)
+        self.dpi_box.hide()
+        v.addWidget(self.dpi_box)
 
         v.addStretch(1)
         clear = QPushButton("Clear this key", objectName="Ghost")
@@ -4059,27 +4080,6 @@ class DevicePage(QWidget):
         self.save.setEnabled(False)
         bar.addWidget(self.save)
         v.addLayout(bar)
-
-        self.dpi_row = QWidget()
-        d = QHBoxLayout(self.dpi_row)
-        d.setContentsMargins(0, 0, 0, 0)
-        d.addWidget(QLabel("DPI steps"))
-        self.dpi_steps = QLineEdit()
-        self.dpi_steps.setPlaceholderText("800, 1800, 4500, 9000, 16000")
-        self.dpi_steps.setToolTip("What DPI up/down step through on this mouse, "
-                                  f"{ENGINE.DPI_MIN}–{ENGINE.DPI_MAX}")
-        self.dpi_steps.setMaximumWidth(260)
-        d.addWidget(self.dpi_steps)
-        self.dpi_save = QPushButton("Save steps")
-        d.addWidget(self.dpi_save)
-        d.addSpacing(10)
-        self.dpi_notify = QCheckBox("Show DPI changes")
-        self.dpi_notify.setToolTip("A desktop notification with the new DPI after each "
-                                   "change (needs notifications on in settings.conf)")
-        d.addWidget(self.dpi_notify)
-        d.addStretch(1)
-        self.dpi_row.hide()
-        v.addWidget(self.dpi_row)
 
         self.banner = QFrame(objectName="Banner")
         b = QHBoxLayout(self.banner)
@@ -4810,9 +4810,10 @@ class MainWindow(QMainWindow):
         p.arrange.toggled.connect(self.toggle_arrange)
         p.save.clicked.connect(self.save_preset)
         p.preset_menu.clicked.connect(self.preset_actions)
-        p.dpi_save.clicked.connect(self.save_dpi_steps)
-        p.dpi_steps.returnPressed.connect(self.save_dpi_steps)
-        p.dpi_notify.toggled.connect(self.toggle_dpi_notify)
+        self.dpi_mouse = None
+        self.panel.dpi_save.clicked.connect(self.save_dpi_steps)
+        self.panel.dpi_steps.returnPressed.connect(self.save_dpi_steps)
+        self.panel.dpi_notify.toggled.connect(self.toggle_dpi_notify)
         self.panel.edited.connect(self.output_edited)
         self.rules.changed.connect(self.update_nav)
         QShortcut(QKeySequence.StandardKey.Save, self, activated=self.save_current)
@@ -4991,17 +4992,27 @@ class MainWindow(QMainWindow):
 
     # DPI -----------------------------------------------------------------
     def show_dpi_settings(self):
-        p = self.page
-        razer = is_razer_mouse(self.device)
-        p.dpi_row.setVisible(razer)
-        if razer:
-            p.dpi_steps.setText(", ".join(str(d) for d in dpi_steps_for(self.device)))
-            p.dpi_notify.blockSignals(True)
-            p.dpi_notify.setChecked(load_devices().get("dpi_notifications", True) is not False)
-            p.dpi_notify.blockSignals(False)
+        """DPI steps of the mouse on show, or else of the connected Razer mouse
+        — DPI actions on a keypad change that one."""
+        panel = self.panel
+        if is_razer_mouse(self.device):
+            mouse = self.device
+        else:
+            mouse = next(iter(sorted(set(ENGINE.razer_mice().values()))), None)
+        self.dpi_mouse = mouse
+        panel.dpi_box.setVisible(mouse is not None)
+        if mouse is None:
+            return
+        panel.dpi_steps_label.setText(f"Steps for {short_name(mouse)}")
+        panel.dpi_steps.setText(", ".join(str(d) for d in dpi_steps_for(mouse)))
+        panel.dpi_notify.blockSignals(True)
+        panel.dpi_notify.setChecked(load_devices().get("dpi_notifications", True) is not False)
+        panel.dpi_notify.blockSignals(False)
 
     def save_dpi_steps(self):
-        text = self.page.dpi_steps.text()
+        if not self.dpi_mouse:
+            return
+        text = self.panel.dpi_steps.text()
         try:
             values = [int(part) for part in re.split(r"[,\s]+", text.strip()) if part]
         except ValueError:
@@ -5015,13 +5026,13 @@ class MainWindow(QMainWindow):
             return
         data = load_devices()
         devices = data.setdefault("devices", {})
-        devices.setdefault(self.device, {})["dpi_steps"] = list(steps)
+        devices.setdefault(self.dpi_mouse, {})["dpi_steps"] = list(steps)
         try:
             save_devices(data)
         except OSError as exc:
             QMessageBox.warning(self, "DPI steps", f"Could not save: {exc}")
             return
-        self.page.dpi_steps.setText(", ".join(str(d) for d in steps))
+        self.panel.dpi_steps.setText(", ".join(str(d) for d in steps))
         live = engine_send("dpi-steps", steps=ENGINE.dpi_steps_of(data)).get("ok")
         self.notify("DPI steps saved" + ("" if live else
                                          " (the engine picks them up on the next apply)"))

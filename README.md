@@ -34,11 +34,10 @@ libraries.
 - **A Naga Chroma's DPI buttons are remappable.** Left unmapped they step the
   DPI as before (their tiles say `DPI ↑`/`DPI ↓`); map them to anything else
   and that wins.
-- **DPI steps per mouse.** A Razer mouse's page has a **DPI steps** field
-  (default 800, 1800, 4500, 9000, 16000), saved in `devices.json` beside
-  `config.txt`.
+- **DPI steps per mouse.** Set in the key panel's DPI section (default 800,
+  1800, 4500, 9000, 16000), saved in `devices.json` beside `config.txt`.
 - **DPI notifications.** Each change pops up the new DPI, replacing the last
-  one; **Show DPI changes** on the mouse's page turns them off.
+  one; a checkbox in the same DPI section turns them off.
 
 ## What's new in 2.1
 
@@ -244,10 +243,11 @@ preset — click one to jump to its rules.
   wheel and tilt directions you scroll or tilt.
 - **Arrange** lets you drag keys into place (they snap to half-key steps);
   right-click a key to rename its label, make it wider or taller, or remove it.
-- On an openrazer mouse, **DPI steps** sets what DPI up/down step through, and
-  **Show DPI changes** whether each change gets a notification. Both are kept
-  in `devices.json` beside `config.txt`; the engine is sent the steps with
-  every preset it applies.
+- The key panel's **DPI** section also holds the DPI steps that DPI up/down
+  step through — for the mouse on show, or on any other device for the
+  connected openrazer mouse it names — and whether each change gets a
+  notification. Both are kept in `devices.json` beside `config.txt`; the
+  engine is sent the steps with every preset it applies.
 - Layouts are saved per device in `layouts/` beside `config.txt`. A device
   without one shows just its mapped keys until you learn it.
 - Keys mapped in the preset but not in the layout, and key combinations, are
