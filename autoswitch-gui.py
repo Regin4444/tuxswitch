@@ -3880,8 +3880,9 @@ class MappingPanel(QFrame):
         self.dpi_save = QPushButton("Save")
         steps_row.addWidget(self.dpi_save)
         d.addLayout(steps_row)
-        self.dpi_notify = QCheckBox("Show a notification when the DPI changes")
-        self.dpi_notify.setToolTip("Needs notifications on in settings.conf")
+        self.dpi_notify = QCheckBox("Show the new DPI on screen")
+        self.dpi_notify.setToolTip("Plasma's on-screen popup, or a notification on other "
+                                   "desktops. Needs notifications on in settings.conf")
         d.addWidget(self.dpi_notify)
         self.dpi_box.hide()
         v.addWidget(self.dpi_box)

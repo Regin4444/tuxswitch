@@ -36,8 +36,9 @@ libraries.
   and that wins.
 - **DPI steps per mouse.** Set in the key panel's DPI section (default 800,
   1800, 4500, 9000, 16000), saved in `devices.json` beside `config.txt`.
-- **DPI notifications.** Each change pops up the new DPI, replacing the last
-  one; a checkbox in the same DPI section turns them off.
+- **The new DPI on screen.** Each change shows the new DPI in Plasma's
+  on-screen display (the volume popup), or as a notification on other
+  desktops; a checkbox in the same DPI section turns it off.
 
 ## What's new in 2.1
 
@@ -245,8 +246,8 @@ preset — click one to jump to its rules.
   right-click a key to rename its label, make it wider or taller, or remove it.
 - The key panel's **DPI** section also holds the DPI steps that DPI up/down
   step through — for the mouse on show, or on any other device for the
-  connected openrazer mouse it names — and whether each change gets a
-  notification. Both are kept in `devices.json` beside `config.txt`; the
+  connected openrazer mouse it names — and whether each change is shown on
+  screen. Both are kept in `devices.json` beside `config.txt`; the
   engine is sent the steps with every preset it applies.
 - Layouts are saved per device in `layouts/` beside `config.txt`. A device
   without one shows just its mapped keys until you learn it.
@@ -413,10 +414,11 @@ A preset file looks like this:
 - **DPI actions** change every openrazer mouse that's connected, and do nothing
   (with a note in the engine log) when there is none. DPI set this way isn't
   stored on the mouse, which starts from its own default after a replug. The
-  notifications come from a small helper the auto-switch service runs
+  new DPI is shown by a small helper the auto-switch service runs
   (`remap-engine.py watch-dpi --notify`), as the engine itself can't reach the
-  desktop; `notifications=0` in `settings.conf` turns them off along with the
-  rest.
+  desktop. It uses Plasma's on-screen display, because Plasma refuses a quick
+  burst of notifications as spam; elsewhere it falls back to a notification.
+  `notifications=0` in `settings.conf` turns it off along with the rest.
 - **Razer driver mode.** For a mouse driven by openrazer, the engine writes
   `device_mode` (driver mode) while the active preset maps the wheel or tilt,
   and while the window is learning or recording from that mouse, and restores

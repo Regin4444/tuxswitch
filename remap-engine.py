@@ -1926,10 +1926,25 @@ def config_dir():
     return Path(__file__).resolve().parent
 
 
+def show_osd(text):
+    """Plasma's on-screen display — the volume/brightness popup. It is made
+    for rapid changes, where Plasma refuses a burst of notifications as spam.
+    False where there is no Plasma, so the caller can fall back."""
+    import subprocess
+    try:
+        return subprocess.run(
+            ["gdbus", "call", "--session", "--dest", "org.kde.plasmashell",
+             "--object-path", "/org/kde/osdService",
+             "--method", "org.kde.osdService.showText", "input-mouse", text],
+            capture_output=True, timeout=3).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def watch_dpi(socket_path, devices_file, notify):
     """Print each DPI change the engine reports; with `notify`, also show it
-    as a desktop notification replacing the previous one. Reconnects when the
-    engine restarts; runs until killed."""
+    on screen — Plasma's OSD, else a notification replacing the previous one.
+    Reconnects when the engine restarts; runs until killed."""
     import subprocess
     note_id = None
     while True:
@@ -1950,15 +1965,22 @@ def watch_dpi(socket_path, devices_file, notify):
                 if not notify or read_devices_file(devices_file).get(
                         "dpi_notifications", True) is False:
                     continue
+                text = f"DPI {msg['new']}"
+                if show_osd(text):
+                    continue
                 cmd = ["notify-send", "-a", "TuxSwitch", "-p", "-t", "1500",
-                       f"DPI {msg['new']}", f"{msg.get('old')} → {msg['new']}"]
+                       "-h", "boolean:transient:true", text, f"{msg.get('old')} → {msg['new']}"]
                 if note_id:
                     cmd[1:1] = ["-r", note_id]
                 try:
                     out = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
-                    note_id = out.stdout.strip() or note_id
-                except (OSError, subprocess.SubprocessError):
-                    pass
+                    # A refused one leaves nothing to replace: start afresh next time.
+                    note_id = out.stdout.strip() if out.returncode == 0 else None
+                    if out.returncode:
+                        print(f"notify-send failed ({out.returncode}): {out.stderr.strip()}",
+                              file=sys.stderr, flush=True)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    print(f"notify-send failed: {exc}", file=sys.stderr, flush=True)
         except OSError:
             pass
         finally:
