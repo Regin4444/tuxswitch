@@ -14,13 +14,15 @@
 # gets its own.
 #
 # Copy this to config.txt (or let install.sh do it) and edit to taste.
+# The rules below are commented-out examples; replace the device names with
+# your own and remove the leading '# ' to enable them.
 
 # Razer Razer Tartarus V2
-Palworld-Win64-Shipping.exe|Razer Razer Tartarus V2|Palworld
-tModLoader|Razer Razer Tartarus V2|Terraria
+# Palworld-Win64-Shipping.exe|Razer Razer Tartarus V2|Palworld
+# tModLoader|Razer Razer Tartarus V2|Terraria
 # fallback when nothing above is running:
-DEFAULT|Razer Razer Tartarus V2|Default
+# DEFAULT|Razer Razer Tartarus V2|Default
 
 # A second device is configured the same way and switches independently.
 # Razer Razer Naga Trinity
-DEFAULT|Razer Razer Naga Trinity|Default
+# DEFAULT|Razer Razer Naga Trinity|Default

@@ -175,6 +175,10 @@ run_worker(){
   trap 'log "Exiting."; exit 0' INT TERM HUP
   local last_reload=0
   declare -A LAST_PRESET   # device -> preset currently applied
+  # A preset that failed is not retried every check: it is retried quietly at
+  # each config reload, and notified only once until something changes.
+  declare -A FAILED_PRESET    # device -> preset that failed since last reload
+  declare -A NOTIFIED_FAIL    # device -> failed preset already notified
   declare -a CONFIG_LINES
 
   load_config(){
@@ -192,6 +196,7 @@ run_worker(){
     else
       log "Config not found: ${CONFIG_FILE}"
     fi
+    FAILED_PRESET=()   # give failed presets another try (device plugged in?)
     last_reload="$(date +%s)"
   }
 
@@ -202,18 +207,24 @@ run_worker(){
     local key="${device//[^a-zA-Z0-9]/_}"
     local previous="${LAST_PRESET[$key]:-}"
     [[ "$preset" == "$previous" ]] && return 0
+    [[ "$preset" == "${FAILED_PRESET[$key]:-}" ]] && return 0
 
     log "Switching to preset '${preset}' on device '${device}'"
     local out
     if out="$(engine apply "${device}" "${preset}" 2>&1)"; then
       [[ -n "$out" ]] && log "$out"
       LAST_PRESET[$key]="$preset"
+      unset 'FAILED_PRESET[$key]' 'NOTIFIED_FAIL[$key]'
       notify "Profile applied" "Device: ${device}
 Preset: ${preset}"
     else
       log "Failed to apply preset '${preset}' for device '${device}': ${out}"
-      notify "Profile switch failed" "Device: ${device}
+      FAILED_PRESET[$key]="$preset"
+      if [[ "${NOTIFIED_FAIL[$key]:-}" != "$preset" ]]; then
+        NOTIFIED_FAIL[$key]="$preset"
+        notify "Profile switch failed" "Device: ${device}
 Preset: ${preset}"
+      fi
     fi
   }
 
@@ -278,6 +289,8 @@ Preset: ${preset}"
     if [[ "$pid" != "$engine_seen" ]]; then
       [[ -n "$engine_seen" ]] && log "Engine restarted; re-applying presets."
       LAST_PRESET=()
+      FAILED_PRESET=()
+      NOTIFIED_FAIL=()
       engine_seen="$pid"
     fi
 
