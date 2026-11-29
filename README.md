@@ -28,7 +28,7 @@ libraries.
 
 - **Any key can change the DPI.** New actions for a key's output — `dpi_up()`,
   `dpi_down()`, `dpi(800)` to jump to a value, and `dpi_hold(400)` for a sniper
-  button (that DPI while held, then back) — from the **DPI ▾** button in the key
+  button (that DPI while held, then back) — from the **DPI** section of the key
   panel. They work from any device, keypad or keyboard included, and change
   every connected openrazer mouse.
 - **A Naga Chroma's DPI buttons are remappable.** Left unmapped they step the

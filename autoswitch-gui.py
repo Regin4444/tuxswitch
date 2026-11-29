@@ -3831,7 +3831,7 @@ class MappingPanel(QFrame):
                                      "between them")
         self.record_macro.clicked.connect(lambda: self.record(single=False))
         row.addWidget(self.record_macro)
-        self.dpi_button = QPushButton("DPI ▾")
+        self.dpi_button = QPushButton("Set this key to a DPI action")
         self.dpi_button.setToolTip("Make this key change a Razer mouse's DPI")
         dpi_menu = QMenu(self.dpi_button)
         dpi_menu.addAction("DPI up", lambda: self.set_output("dpi_up()"))
@@ -3841,7 +3841,6 @@ class MappingPanel(QFrame):
         dpi_menu.addAction("Sniper while held…", lambda: self.ask_dpi(
             "dpi_hold", "Sniper", "Use this DPI while the key is held:"))
         self.dpi_button.setMenu(dpi_menu)
-        row.addWidget(self.dpi_button)
         v.addLayout(row)
 
         v.addSpacing(8)
@@ -3861,6 +3860,10 @@ class MappingPanel(QFrame):
         loop.addWidget(self.delay)
         self.loop.currentIndexChanged.connect(lambda i: self.delay.setEnabled(i != 0))
         v.addLayout(loop)
+
+        v.addSpacing(8)
+        v.addWidget(QLabel("<b>DPI</b>"))
+        v.addWidget(self.dpi_button)
 
         v.addStretch(1)
         clear = QPushButton("Clear this key", objectName="Ghost")
