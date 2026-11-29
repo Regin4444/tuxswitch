@@ -46,7 +46,7 @@ except ImportError:  # the client half still works for `check` and `import`
     ecodes = None
 
 APP_NAME = "tuxswitch"
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 PRESET_FORMAT = "tuxswitch-preset"
 # Written before the rename to TuxSwitch; read the same, rewritten on save.
 LEGACY_FORMATS = {"saitos-autoswitcher-preset"}
@@ -94,7 +94,41 @@ RAZER_NORMAL_MODE, RAZER_DRIVER_MODE = b"\x00\x00", b"\x03\x00"
 # itself, unless the preset maps those buttons.
 RAZER_VENDOR = 0x1532
 RAZER_DPI_BUTTONS = {0x0053: (0x114, 0x113)}   # Naga Chroma: BTN_EXTRA, BTN_SIDE
-DPI_STEPS = (800, 1800, 4500, 9000, 16000)
+DPI_STEPS = (800, 1800, 4500, 9000, 16000)   # unless devices.json sets a mouse's own
+DPI_MIN, DPI_MAX = 100, 50000
+# Per-device settings the engine can't read itself (it runs as root with the
+# home directory hidden), so its clients send them along: beside config.txt.
+DEVICES_FILE = "devices.json"
+
+
+def valid_dpi_steps(value):
+    """A list of DPI steps, sorted and de-duplicated, or None if unusable."""
+    if not isinstance(value, list) or not value:
+        return None
+    if not all(isinstance(v, int) and not isinstance(v, bool)
+               and DPI_MIN <= v <= DPI_MAX for v in value):
+        return None
+    return tuple(sorted(set(value)))
+
+
+def read_devices_file(path):
+    """devices.json as a dict: {"dpi_notifications": bool,
+    "devices": {name: {"dpi_steps": [...]}}}. Missing or broken -> {}."""
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def dpi_steps_of(devices_data):
+    """{device name: [steps]} from devices.json's contents — what clients send."""
+    out = {}
+    for name, entry in (devices_data.get("devices") or {}).items():
+        steps = valid_dpi_steps((entry or {}).get("dpi_steps")) if isinstance(entry, dict) else None
+        if isinstance(name, str) and steps:
+            out[name] = list(steps)
+    return out
 
 
 def scroll_trigger(ev_code, value):
@@ -327,6 +361,10 @@ SIGNATURES = {
     "mouse": (["direction", "speed", "acceleration"], {"acceleration": 1}, None),
     "mouse_xy": (["x", "y", "acceleration"], {"x": 0, "y": 0, "acceleration": 1}, None),
     "wheel": (["direction", "speed"], {}, None),
+    "dpi_up": ([], {}, None),
+    "dpi_down": ([], {}, None),
+    "dpi": (["value"], {}, None),
+    "dpi_hold": (["value"], {}, None),
 }
 SYMBOL_PARAMS = {"key": "symbol", "key_down": "symbol", "key_up": "symbol",
                  "modify": "modifier"}
@@ -424,6 +462,13 @@ def validate(macro):
                 raise MacroError(f"{fn}(): direction must be up, down, left or right")
             if not is_number(bound["speed"]):
                 raise MacroError(f"{fn}(): speed “{bound['speed']}” is not a number")
+        elif fn in ("dpi", "dpi_hold"):
+            value = bound["value"]
+            if not isinstance(value, Var) and not (
+                    isinstance(value, int) and not isinstance(value, bool)
+                    and DPI_MIN <= value <= DPI_MAX):
+                raise MacroError(f"{fn}(): DPI must be a whole number from "
+                                 f"{DPI_MIN} to {DPI_MAX}, got “{value}”")
         elif fn == "parallel":
             for value in bound["macros"]:
                 if not isinstance(value, Macro):
@@ -572,8 +617,9 @@ def collect_toggles(macro, out):
 class MacroRunner:
     """Runs one compiled macro. emit(type, code, value) writes an event."""
 
-    def __init__(self, macro, emit, variables, settings, listeners):
+    def __init__(self, macro, emit, variables, settings, listeners, dpi=None):
         self.macro = macro
+        self.dpi = dpi                 # DpiControl, for the dpi_*() actions
         self.emit = emit
         self.vars = variables
         self.key_pause = max(0, float(settings.get("key_pause_ms", 0))) / 1000
@@ -790,6 +836,35 @@ class MacroRunner:
         await asyncio.gather(self._axis(ecodes.REL_X, self.value(a["x"]), fraction),
                              self._axis(ecodes.REL_Y, self.value(a["y"]), fraction))
 
+    def dpi_value(self, a, fn):
+        value = self.value(a["value"])
+        if not isinstance(value, int) or not DPI_MIN <= value <= DPI_MAX:
+            raise MacroError(f"{fn}(): “{value}” is not a DPI")
+        return value
+
+    async def fn_dpi_up(self, _a, _call):
+        if self.dpi:
+            self.dpi.step(True)
+
+    async def fn_dpi_down(self, _a, _call):
+        if self.dpi:
+            self.dpi.step(False)
+
+    async def fn_dpi(self, a, _call):
+        value = self.dpi_value(a, "dpi")
+        if self.dpi:
+            self.dpi.set(value)
+
+    async def fn_dpi_hold(self, a, _call):
+        """Sniper: this DPI while the trigger is held, then back."""
+        value = self.dpi_value(a, "dpi_hold")
+        previous = self.dpi.set(value) if self.dpi else {}
+        try:
+            await self.state.released.wait()
+        finally:
+            if self.dpi:
+                self.dpi.restore(previous)
+
     async def fn_wheel(self, a, _call):
         low, high, sign = {
             "up": (ecodes.REL_WHEEL, ecodes.REL_WHEEL_HI_RES, 1),
@@ -963,26 +1038,95 @@ def tilt_gaps(path):
     return delay + TILT_MARGIN, repeat + TILT_MARGIN
 
 
-def step_dpi(hid, up, name):
-    """Move an openrazer mouse to the next DPI step up or down from where it
-    is; it stays put at either end."""
+def read_dpi(hid):
     try:
-        current = int((hid / "dpi").read_text().split(":")[0])
+        return int((hid / "dpi").read_text().split(":")[0])
     except (OSError, ValueError):
         return None
-    if up:
-        target = next((d for d in DPI_STEPS if d > current), DPI_STEPS[-1])
-    else:
-        target = next((d for d in reversed(DPI_STEPS) if d < current), DPI_STEPS[0])
-    if target == current:
-        return current
+
+
+def write_dpi(hid, value, name):
     try:
-        (hid / "dpi").write_bytes(struct.pack(">H", target))
+        (hid / "dpi").write_bytes(struct.pack(">H", value))
     except OSError as exc:
         log(f"{name}: cannot set DPI via {hid}: {exc}")
-        return None
-    log(f"{name}: DPI {current} -> {target}")
-    return target
+        return False
+    return True
+
+
+def next_dpi(current, up, steps):
+    """The step after `current` going up or down; stays put at either end."""
+    if up:
+        return next((d for d in steps if d > current), steps[-1])
+    return next((d for d in reversed(steps) if d < current), steps[0])
+
+
+def razer_mice():
+    """{openrazer dir: device name} for every connected openrazer mouse."""
+    mice = {}
+    for path in list_event_nodes():
+        identity = node_identity(path)
+        if identity:
+            for hid in razer_pointer_dirs(identity[0]):
+                mice[hid] = identity[0]
+    return mice
+
+
+class DpiControl:
+    """DPI changes on openrazer mice: from the Naga's own DPI buttons in driver
+    mode, and from the dpi_*() macro actions on any key."""
+
+    def __init__(self, engine):
+        self.engine = engine
+        self.steps = {}           # device name -> tuple of steps, from clients
+
+    def load(self, steps):
+        """Every device's steps at once, as clients send them (devices.json)."""
+        if not isinstance(steps, dict):
+            return
+        loaded = {}
+        for name, value in steps.items():
+            valid = valid_dpi_steps(value)
+            if isinstance(name, str) and valid:
+                loaded[name] = valid
+        self.steps = loaded
+
+    def targets(self, only=None):
+        mice = razer_mice() if only is None else only
+        if not mice:
+            log("DPI action: no openrazer mouse is connected")
+        return mice
+
+    def changed(self, name, old, new):
+        log(f"{name}: DPI {old} -> {new}")
+        self.engine.broadcast_dpi(name, old, new)
+
+    def step(self, up, only=None):
+        for hid, name in self.targets(only).items():
+            current = read_dpi(hid)
+            if current is None:
+                continue
+            target = next_dpi(current, up, self.steps.get(name, DPI_STEPS))
+            if target != current and write_dpi(hid, target, name):
+                self.changed(name, current, target)
+
+    def set(self, value):
+        """Set every mouse to `value`. {dir: (name, previous DPI)} for restore()."""
+        previous = {}
+        for hid, name in self.targets().items():
+            current = read_dpi(hid)
+            if current is None:
+                continue
+            previous[hid] = (name, current)
+            if current != value and write_dpi(hid, value, name):
+                self.changed(name, current, value)
+        return previous
+
+    def restore(self, previous):
+        for hid, (name, value) in previous.items():
+            current = read_dpi(hid)
+            if current is not None and current != value and write_dpi(hid, value, name):
+                self.changed(name, current, value)
 
 
 class DriverModes:
@@ -1149,7 +1293,7 @@ class CompiledMapping:
         if kind == "macro":
             self.runner = MacroRunner(payload, binding.emit_for(self),
                                       binding.engine.variables, settings,
-                                      binding.listeners)
+                                      binding.listeners, binding.engine.dpi)
 
     def activate(self):
         if self.active:
@@ -1409,7 +1553,7 @@ class DeviceBinding:
             if node.razer not in self.engine.driver_modes.ours or ev.code in self.route:
                 return False
             self.dpi_down.add(ev.code)
-            step_dpi(node.razer, ev.code == node.dpi_buttons[0], self.name)
+            self.engine.dpi.step(ev.code == node.dpi_buttons[0], only={node.razer: self.name})
             return True
         if ev.code in self.dpi_down:     # its release or repeat
             if ev.value == 0:
@@ -1497,6 +1641,8 @@ class Engine:
         self.watchers = {}           # device name -> {StreamWriter}
         self.outputs = None
         self.driver_modes = DriverModes(self)
+        self.dpi = DpiControl(self)
+        self.dpi_watchers = set()    # StreamWriters of `watch-dpi` clients
 
     def note_error(self, text):
         self.recent_errors = (self.recent_errors + [f"{time.strftime('%H:%M:%S')} {text}"])[-20:]
@@ -1511,6 +1657,8 @@ class Engine:
             device = msg.get("device")
             if not isinstance(device, str) or not device:
                 return {"ok": False, "error": "no device given"}
+            if "dpi_steps" in msg:
+                self.dpi.load(msg["dpi_steps"])
             binding = self.bindings.get(device) or DeviceBinding(self, device)
             try:
                 errors = binding.apply(str(msg.get("preset_name") or "?"), msg.get("preset"))
@@ -1549,6 +1697,9 @@ class Engine:
                 self.pause_handle.cancel()
                 self.pause_handle = None
             self.set_paused(False)
+            return {"ok": True}
+        if cmd == "dpi-steps":
+            self.dpi.load(msg.get("steps"))
             return {"ok": True}
         if cmd == "scroll-capture":
             # The GUI is about to learn or record from this device: let its
@@ -1603,6 +1754,27 @@ class Engine:
                 continue
             writer.write(line)
 
+    def broadcast_dpi(self, device, old, new):
+        """Tell `watch-dpi` clients (the notification helper) a DPI changed."""
+        line = (json.dumps({"device": device, "old": old, "new": new}) + "\n").encode()
+        for writer in list(self.dpi_watchers):
+            transport = writer.transport
+            if transport.is_closing() or transport.get_write_buffer_size() > 65536:
+                self.dpi_watchers.discard(writer)
+                writer.close()
+                continue
+            writer.write(line)
+
+    async def watch_dpi(self, reader, writer):
+        self.dpi_watchers.add(writer)
+        writer.write((json.dumps({"ok": True, "watching": "dpi"}) + "\n").encode())
+        try:
+            await writer.drain()
+            while await reader.read(1024):
+                pass
+        finally:
+            self.dpi_watchers.discard(writer)
+
     async def watch(self, device, reader, writer):
         """Keep the connection open, streaming key presses, until it closes."""
         writers = self.watchers.setdefault(device, set())
@@ -1636,6 +1808,9 @@ class Engine:
                         if isinstance(msg, dict) and msg.get("command") == "watch" \
                                 and isinstance(msg.get("device"), str):
                             await self.watch(msg["device"], reader, writer)
+                            return
+                        if isinstance(msg, dict) and msg.get("command") == "watch-dpi":
+                            await self.watch_dpi(reader, writer)
                             return
                         reply = self.request(msg if isinstance(msg, dict) else {})
                     except ValueError:
@@ -1697,10 +1872,11 @@ class Engine:
         log("shutting down")
         # Watch clients keep their connection open for good; close them, or
         # the server waits for them forever and the service never stops.
-        for writers in list(self.watchers.values()):
+        for writers in list(self.watchers.values()) + [self.dpi_watchers]:
             for writer in list(writers):
                 writer.close()
         self.watchers.clear()
+        self.dpi_watchers.clear()
         server.close()
         hotplug.cancel()
         for binding in self.bindings.values():
@@ -1741,6 +1917,58 @@ def read_engine_conf(path=ENGINE_CONF):
 
 # ---------------------------------------------------------------- client side
 
+def config_dir():
+    """The folder config.txt is in: AUTOSWITCH_CONFIG(_DIR), else this file's."""
+    if os.environ.get("AUTOSWITCH_CONFIG"):
+        return Path(os.environ["AUTOSWITCH_CONFIG"]).expanduser().parent
+    if os.environ.get("AUTOSWITCH_CONFIG_DIR"):
+        return Path(os.environ["AUTOSWITCH_CONFIG_DIR"]).expanduser()
+    return Path(__file__).resolve().parent
+
+
+def watch_dpi(socket_path, devices_file, notify):
+    """Print each DPI change the engine reports; with `notify`, also show it
+    as a desktop notification replacing the previous one. Reconnects when the
+    engine restarts; runs until killed."""
+    import subprocess
+    note_id = None
+    while True:
+        try:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.connect(socket_path or DEFAULT_SOCKET)
+            sock.sendall(b'{"command": "watch-dpi"}\n')
+            stream = sock.makefile("rb")
+            for line in stream:
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if "new" not in msg:
+                    continue
+                print(f"{msg.get('device')}: DPI {msg.get('old')} -> {msg['new']}", flush=True)
+                # Read each time, so the window's on/off switch applies at once.
+                if not notify or read_devices_file(devices_file).get(
+                        "dpi_notifications", True) is False:
+                    continue
+                cmd = ["notify-send", "-a", "TuxSwitch", "-p", "-t", "1500",
+                       f"DPI {msg['new']}", f"{msg.get('old')} → {msg['new']}"]
+                if note_id:
+                    cmd[1:1] = ["-r", note_id]
+                try:
+                    out = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+                    note_id = out.stdout.strip() or note_id
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        except OSError:
+            pass
+        finally:
+            try:
+                sock.close()
+            except (OSError, UnboundLocalError):
+                pass
+        time.sleep(2)
+
+
 def preset_dir(explicit=None):
     """Where presets live: beside config.txt, like everything else.
 
@@ -1751,12 +1979,7 @@ def preset_dir(explicit=None):
         return Path(explicit).expanduser()
     if os.environ.get("AUTOSWITCH_PRESET_DIR"):
         return Path(os.environ["AUTOSWITCH_PRESET_DIR"]).expanduser()
-    if os.environ.get("AUTOSWITCH_CONFIG"):
-        base = Path(os.environ["AUTOSWITCH_CONFIG"]).expanduser().parent
-    elif os.environ.get("AUTOSWITCH_CONFIG_DIR"):
-        base = Path(os.environ["AUTOSWITCH_CONFIG_DIR"]).expanduser()
-    else:
-        base = Path(__file__).resolve().parent
+    base = config_dir()
     settings = base / "settings.conf"
     try:
         for line in settings.read_text().splitlines():
@@ -1975,6 +2198,8 @@ def main(argv=None):
     parser.add_argument("--socket", help="engine socket (default %(default)s)",
                         default=os.environ.get("AUTOSWITCH_ENGINE_SOCKET") or DEFAULT_SOCKET)
     parser.add_argument("--preset-dir", help="preset folder (default: presets/ beside config.txt)")
+    parser.add_argument("--devices-file",
+                        help=f"per-device settings (default: {DEVICES_FILE} beside config.txt)")
     sub = parser.add_subparsers(dest="command", required=True)
     d = sub.add_parser("daemon", help="run the engine (root)")
     d.add_argument("--allow-uid", type=int, action="append", default=[],
@@ -2001,7 +2226,18 @@ def main(argv=None):
     i = sub.add_parser("import", help="copy Input Remapper presets into this format")
     i.add_argument("--from", dest="source", help="Input Remapper presets folder")
     i.add_argument("--force", action="store_true", help="overwrite presets already imported")
+    w = sub.add_parser("watch-dpi", help="print DPI changes as they happen")
+    w.add_argument("--notify", action="store_true", help="also show desktop notifications")
     args = parser.parse_args(argv)
+    devices_file = Path(args.devices_file).expanduser() if args.devices_file \
+        else config_dir() / DEVICES_FILE
+
+    if args.command == "watch-dpi":
+        try:
+            watch_dpi(args.socket, devices_file, args.notify)
+        except KeyboardInterrupt:
+            pass
+        return 0
 
     if args.command == "daemon":
         if evdev is None:
@@ -2047,7 +2283,9 @@ def main(argv=None):
             print(exc, file=sys.stderr)
             return 1
         reply = send({"command": "apply", "device": args.device,
-                      "preset_name": args.preset, "preset": data}, args.socket)
+                      "preset_name": args.preset, "preset": data,
+                      "dpi_steps": dpi_steps_of(read_devices_file(devices_file))},
+                     args.socket)
     elif args.command == "stop":
         reply = send({"command": "stop", "device": args.device}, args.socket)
     elif args.command == "pause":

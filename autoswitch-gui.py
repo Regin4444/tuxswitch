@@ -384,6 +384,45 @@ def unreadable_input_names():
     return names
 
 
+def devices_file():
+    return CONFIG_FILE.parent / ENGINE.DEVICES_FILE
+
+
+def load_devices():
+    return ENGINE.read_devices_file(devices_file())
+
+
+def save_devices(data):
+    path = devices_file()
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    tmp.replace(path)
+
+
+def dpi_steps_for(device):
+    return ENGINE.dpi_steps_of(load_devices()).get(device) or list(ENGINE.DPI_STEPS)
+
+
+def is_razer_mouse(device):
+    """An openrazer-driven mouse, whose DPI TuxSwitch can set."""
+    return bool(ENGINE.razer_pointer_dirs(device))
+
+
+def razer_dpi_buttons(device):
+    """(DPI up, DPI down) button codes when this is a mouse whose own DPI
+    buttons the engine handles in driver mode, else ()."""
+    for path in device_nodes(device):
+        ids = Path("/sys/class/input") / Path(path).name / "device" / "id"
+        try:
+            vendor = int((ids / "vendor").read_text(), 16)
+            product = int((ids / "product").read_text(), 16)
+        except (OSError, ValueError):
+            continue
+        if vendor == ENGINE.RAZER_VENDOR and product in ENGINE.RAZER_DPI_BUTTONS:
+            return ENGINE.RAZER_DPI_BUTTONS[product]
+    return ()
+
+
 def device_nodes(device_name):
     """Every /dev/input node carrying this device's name, readable or not.
 
@@ -500,7 +539,8 @@ def apply_now(device, preset):
         data, _notes = read_preset(path, device)
     except (OSError, ValueError) as exc:
         return False, f"could not read “{preset}”: {exc}"
-    reply = engine_send("apply", device=device, preset_name=preset, preset=data)
+    reply = engine_send("apply", device=device, preset_name=preset, preset=data,
+                        dpi_steps=ENGINE.dpi_steps_of(load_devices()))
     if not reply.get("ok"):
         return False, reply.get("error", "apply failed")
     problems = reply.get("errors") or []
@@ -3116,6 +3156,23 @@ def key_label(code):
     return FRIENDLY_KEYS.get(name, name if len(name) <= 3 else name.title())
 
 
+def dpi_summary(text):
+    """A tile's text for a DPI action, when that is all the output does."""
+    compact = re.sub(r"\s+", "", text)
+    if compact == "dpi_up()":
+        return "DPI ↑"
+    if compact == "dpi_down()":
+        return "DPI ↓"
+    m = re.fullmatch(r"dpi(_hold)?\((\d+)\)", compact)
+    if m:
+        # Short enough for a tile: 16000 -> 16k, 1800 -> 1.8k.
+        value = int(m.group(2))
+        short = (str(value) if value < 1000 else f"{value // 1000}k" if value % 1000 == 0
+                 else f"{value / 1000:.1f}k")
+        return f"{'🎯' if m.group(1) else 'DPI'} {short}"
+    return None
+
+
 def summarize_output(output):
     """A few characters for a tile: what the key does, at a glance."""
     text = (output or "").strip()
@@ -3123,6 +3180,9 @@ def summarize_output(output):
         return ""
     if text.lower() == "disable":
         return "off"
+    dpi = dpi_summary(text)
+    if dpi:
+        return dpi
     if "(" not in text:
         parts = []
         for part in text.split("+"):
@@ -3334,6 +3394,7 @@ class KeyCanvas(QWidget):
         super().__init__(parent)
         self.layout_data = {"keys": []}
         self.mapped = {}            # code -> summary text
+        self.defaults = {}          # code -> what it does unmapped (Naga DPI buttons)
         self.problems = set()       # codes whose mapping won't load
         self.current = None
         self.arrange = False
@@ -3474,6 +3535,19 @@ class KeyCanvas(QWidget):
             p.setPen(QColor(TEXT))
             p.drawText(inner.adjusted(0, 10, 0, 0), Qt.AlignmentFlag.AlignCenter,
                        p.fontMetrics().elidedText(self.mapped[code],
+                                                  Qt.TextElideMode.ElideRight, metrics_width))
+        elif code in self.defaults:
+            # Unmapped but not inert: show what it does, dimmed.
+            small = QFont(self.font()); small.setPointSizeF(7.5)
+            p.setFont(small)
+            p.setPen(QColor(MUTED))
+            p.drawText(inner, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
+                       p.fontMetrics().elidedText(label, Qt.TextElideMode.ElideRight,
+                                                  metrics_width))
+            big = QFont(self.font()); big.setPointSizeF(10)
+            p.setFont(big)
+            p.drawText(inner.adjusted(0, 10, 0, 0), Qt.AlignmentFlag.AlignCenter,
+                       p.fontMetrics().elidedText(self.defaults[code],
                                                   Qt.TextElideMode.ElideRight, metrics_width))
         else:
             f = QFont(self.font()); f.setPointSizeF(9.5)
@@ -3710,6 +3784,7 @@ class MappingPanel(QFrame):
         self.setFixedWidth(340)
         self.code = None
         self.loading = False
+        self.defaults = {}         # code -> what the key does when not mapped
         outer = QVBoxLayout(self)
         outer.setContentsMargins(20, 20, 20, 20)
         self.stack = QStackedWidget()
@@ -3756,6 +3831,17 @@ class MappingPanel(QFrame):
                                      "between them")
         self.record_macro.clicked.connect(lambda: self.record(single=False))
         row.addWidget(self.record_macro)
+        self.dpi_button = QPushButton("DPI ▾")
+        self.dpi_button.setToolTip("Make this key change a Razer mouse's DPI")
+        dpi_menu = QMenu(self.dpi_button)
+        dpi_menu.addAction("DPI up", lambda: self.set_output("dpi_up()"))
+        dpi_menu.addAction("DPI down", lambda: self.set_output("dpi_down()"))
+        dpi_menu.addAction("Set DPI…", lambda: self.ask_dpi("dpi", "Set DPI",
+                                                            "Switch to this DPI:"))
+        dpi_menu.addAction("Sniper while held…", lambda: self.ask_dpi(
+            "dpi_hold", "Sniper", "Use this DPI while the key is held:"))
+        self.dpi_button.setMenu(dpi_menu)
+        row.addWidget(self.dpi_button)
         v.addLayout(row)
 
         v.addSpacing(8)
@@ -3784,6 +3870,16 @@ class MappingPanel(QFrame):
 
     MODES = [None, "hold", "toggle", "turbo"]
 
+    def set_output(self, text):
+        self.loop.setCurrentIndex(0)      # DPI actions aren't repeated
+        self.output.setPlainText(text)
+
+    def ask_dpi(self, fn, title, prompt):
+        value, ok = QInputDialog.getInt(self, title, prompt, 800,
+                                        ENGINE.DPI_MIN, ENGINE.DPI_MAX, 100)
+        if ok:
+            self.set_output(f"{fn}({value})")
+
     def show_key(self, code, label, output):
         self.code = code
         self.loading = True
@@ -3811,8 +3907,11 @@ class MappingPanel(QFrame):
     def validate(self):
         text = self.text()
         if not text:
-            self.state.setText(f"<span style='color:{MUTED}'>Not mapped — the key "
-                               "works as normal.</span>")
+            default = self.defaults.get(self.code)
+            self.state.setText(f"<span style='color:{MUTED}'>Not mapped — "
+                               + (f"{default} (this button's default)."
+                                  if default else "the key works as normal.")
+                               + "</span>")
             return
         try:
             ENGINE.compile_output(text)
@@ -3825,6 +3924,12 @@ class MappingPanel(QFrame):
                 f"<span style='color:{WARN}'>⚠ This takes over <b>left click</b>. "
                 "Unless something else in the preset outputs BTN_LEFT, you won't be "
                 "able to click while it's applied.</span>")
+            return
+        if re.search(r"\bdpi(_up|_down|_hold)?\s*\(", text) and not ENGINE.razer_mice():
+            self.state.setText(
+                f"<span style='color:{WARN}'>⚠ No Razer mouse is connected through "
+                "openrazer right now, so the DPI action will do nothing until one "
+                "is.</span>")
             return
         self.state.setText(f"<span style='color:{GOOD}'>✓ Ready</span>")
 
@@ -3951,6 +4056,27 @@ class DevicePage(QWidget):
         self.save.setEnabled(False)
         bar.addWidget(self.save)
         v.addLayout(bar)
+
+        self.dpi_row = QWidget()
+        d = QHBoxLayout(self.dpi_row)
+        d.setContentsMargins(0, 0, 0, 0)
+        d.addWidget(QLabel("DPI steps"))
+        self.dpi_steps = QLineEdit()
+        self.dpi_steps.setPlaceholderText("800, 1800, 4500, 9000, 16000")
+        self.dpi_steps.setToolTip("What DPI up/down step through on this mouse, "
+                                  f"{ENGINE.DPI_MIN}–{ENGINE.DPI_MAX}")
+        self.dpi_steps.setMaximumWidth(260)
+        d.addWidget(self.dpi_steps)
+        self.dpi_save = QPushButton("Save steps")
+        d.addWidget(self.dpi_save)
+        d.addSpacing(10)
+        self.dpi_notify = QCheckBox("Show DPI changes")
+        self.dpi_notify.setToolTip("A desktop notification with the new DPI after each "
+                                   "change (needs notifications on in settings.conf)")
+        d.addWidget(self.dpi_notify)
+        d.addStretch(1)
+        self.dpi_row.hide()
+        v.addWidget(self.dpi_row)
 
         self.banner = QFrame(objectName="Banner")
         b = QHBoxLayout(self.banner)
@@ -4681,6 +4807,9 @@ class MainWindow(QMainWindow):
         p.arrange.toggled.connect(self.toggle_arrange)
         p.save.clicked.connect(self.save_preset)
         p.preset_menu.clicked.connect(self.preset_actions)
+        p.dpi_save.clicked.connect(self.save_dpi_steps)
+        p.dpi_steps.returnPressed.connect(self.save_dpi_steps)
+        p.dpi_notify.toggled.connect(self.toggle_dpi_notify)
         self.panel.edited.connect(self.output_edited)
         self.rules.changed.connect(self.update_nav)
         QShortcut(QKeySequence.StandardKey.Save, self, activated=self.save_current)
@@ -4853,8 +4982,54 @@ class MainWindow(QMainWindow):
         p.title.setText(short_name(device))
         p.title.setToolTip(device)
         p.arrange.setChecked(False)
+        self.show_dpi_settings()
         self.fill_presets()
         self.update_device_status()
+
+    # DPI -----------------------------------------------------------------
+    def show_dpi_settings(self):
+        p = self.page
+        razer = is_razer_mouse(self.device)
+        p.dpi_row.setVisible(razer)
+        if razer:
+            p.dpi_steps.setText(", ".join(str(d) for d in dpi_steps_for(self.device)))
+            p.dpi_notify.blockSignals(True)
+            p.dpi_notify.setChecked(load_devices().get("dpi_notifications", True) is not False)
+            p.dpi_notify.blockSignals(False)
+
+    def save_dpi_steps(self):
+        text = self.page.dpi_steps.text()
+        try:
+            values = [int(part) for part in re.split(r"[,\s]+", text.strip()) if part]
+        except ValueError:
+            values = None
+        steps = ENGINE.valid_dpi_steps(values) if values else None
+        if not steps:
+            QMessageBox.warning(self, "DPI steps",
+                                "Enter whole numbers from "
+                                f"{ENGINE.DPI_MIN} to {ENGINE.DPI_MAX}, separated by "
+                                "commas — for example 800, 1800, 4500.")
+            return
+        data = load_devices()
+        devices = data.setdefault("devices", {})
+        devices.setdefault(self.device, {})["dpi_steps"] = list(steps)
+        try:
+            save_devices(data)
+        except OSError as exc:
+            QMessageBox.warning(self, "DPI steps", f"Could not save: {exc}")
+            return
+        self.page.dpi_steps.setText(", ".join(str(d) for d in steps))
+        live = engine_send("dpi-steps", steps=ENGINE.dpi_steps_of(data)).get("ok")
+        self.notify("DPI steps saved" + ("" if live else
+                                         " (the engine picks them up on the next apply)"))
+
+    def toggle_dpi_notify(self, on):
+        data = load_devices()
+        data["dpi_notifications"] = bool(on)
+        try:
+            save_devices(data)
+        except OSError as exc:
+            self.notify(f"could not save: {exc}")
 
     def fill_presets(self, select=None):
         p = self.page
@@ -4981,6 +5156,9 @@ class MainWindow(QMainWindow):
         canvas = p.canvas
         canvas.mapped = {code: summarize_output(entries[i].get("output"))
                          for code, i in mapped.items()}
+        canvas.defaults = dict(zip(razer_dpi_buttons(self.device), ("DPI ↑", "DPI ↓")))
+        self.panel.defaults = {c: f"steps the DPI {'up' if t == 'DPI ↑' else 'down'}"
+                               for c, t in canvas.defaults.items()}
         canvas.problems = set()
         for code, i in mapped.items():
             try:
